@@ -16,6 +16,11 @@ override_dh_auto_install:
 		debian/percona-valkey-audit/usr/lib/valkey/modules/libvalkeyaudit.so
 	install -D -m 0644 packaging/valkey-audit.conf \
 		debian/percona-valkey-audit/etc/valkey/valkey.conf.d/valkey-audit.conf
+	# Embedded SBOM set (SPDX/CycloneDX json+xml, Syft table, license manifest),
+	# generated from the built tree by the shipped gen-module-sbom.sh. Syft is on
+	# PATH via build_package.sh --install_deps; the script fails loudly if missing.
+	sh packaging/gen-module-sbom.sh percona-valkey-audit $$(dpkg-parsechangelog -S Version 2>/dev/null || echo 0) \
+		debian/percona-valkey-audit/usr/share/percona-valkey-audit/sbom .
 override_dh_auto_test:
 	# Tests require a running valkey-server; skip during package build
 	:
