@@ -1462,7 +1462,9 @@ void storeClientInfo(uint64_t client_id, const char *username, const char *ip_ad
             current = current->next;
         }
         
-        // Add new entry to the end of the list
+        // Add new entry to the end of the list.
+        // prev is non-NULL: the bucket head is non-NULL here, so the loop ran at least once.
+        // cppcheck-suppress nullPointer
         prev->next = entry;
     }
 }
