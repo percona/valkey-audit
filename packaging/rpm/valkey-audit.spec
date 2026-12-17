@@ -46,9 +46,15 @@ install -D -m 0755 %{__cmake_builddir}/libvalkeyaudit.so \
 install -D -m 0644 packaging/valkey-audit.conf \
     %{buildroot}%{_sysconfdir}/valkey/valkey.conf.d/valkey-audit.conf
 
+# Embedded SBOM set (SPDX/CycloneDX json+xml, Syft table, license manifest),
+# generated from the built tree by the shipped gen-module-sbom.sh. Syft is put on
+# PATH by build_package.sh --install_deps; the script fails loudly if missing.
+sh packaging/gen-module-sbom.sh %{name} %{version}-%{release} %{buildroot}%{_datadir}/%{name}/sbom .
+
 %files
 %{_libdir}/valkey/modules/libvalkeyaudit.so
 %config(noreplace) %{_sysconfdir}/valkey/valkey.conf.d/valkey-audit.conf
+%{_datadir}/%{name}/
 
 %changelog
 * Mon May 25 2026 Martin Visser <mvisser@hotmail.com> - 1.0.0-1
