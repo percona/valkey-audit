@@ -239,14 +239,42 @@ install_deps() {
 
 # ensure_syft_system — install Syft into /usr/local/bin so the spec/rules can
 # generate the package's SBOM from the built tree. Idempotent; tries curl/wget.
+# Installs a pinned release verified against a pinned SHA-256 (no curl | sh).
+# Update SYFT_VERSION and both hashes together; the hashes are the
+# syft_<version>_linux_<arch>.tar.gz entries in that release's checksums.txt.
 ensure_syft_system() {
     command -v syft &>/dev/null && return 0
-    log_info "Installing Syft (system-wide) for in-package SBOM generation..."
+
+    local SYFT_VERSION="1.58.0"
+    local arch sha
+    case "$(uname -m)" in
+        x86_64)        arch=amd64; sha=8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8 ;;
+        aarch64|arm64) arch=arm64; sha=3d9c44f7ce58599d3bd81461dfec1db79d0df5590485376831b079896448b1e2 ;;
+        *)
+            log_warn "Syft: no pinned build for $(uname -m); the package SBOM step will fail loudly at build time"
+            return 0
+            ;;
+    esac
+
+    local tarball="syft_${SYFT_VERSION}_linux_${arch}.tar.gz"
+    local url="https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/${tarball}"
+    local tmp
+    tmp="$(mktemp -d)"
+
+    log_info "Installing Syft ${SYFT_VERSION} (system-wide) for in-package SBOM generation..."
     if command -v curl &>/dev/null; then
-        curl -sSfL https://get.anchore.io/syft | sh -s -- -b /usr/local/bin >/dev/null 2>&1 || true
+        curl -sSfL -o "${tmp}/${tarball}" "$url" || true
     elif command -v wget &>/dev/null; then
-        wget -qO- https://get.anchore.io/syft | sh -s -- -b /usr/local/bin >/dev/null 2>&1 || true
+        wget -qO "${tmp}/${tarball}" "$url" || true
     fi
+
+    if [[ -s "${tmp}/${tarball}" ]] && echo "${sha}  ${tmp}/${tarball}" | sha256sum --check --status -; then
+        tar xzf "${tmp}/${tarball}" -C "$tmp" syft && install -m 0755 "${tmp}/syft" /usr/local/bin/syft || true
+    else
+        log_warn "Syft download failed or checksum mismatch for ${tarball}"
+    fi
+    rm -rf "$tmp"
+
     command -v syft &>/dev/null || log_warn "Syft not installed; the package SBOM step will fail loudly at build time"
 }
 
