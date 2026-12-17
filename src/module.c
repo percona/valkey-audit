@@ -1436,12 +1436,11 @@ void storeClientInfo(uint64_t client_id, const char *username, const char *ip_ad
         // First entry at this hash index
         username_hash[hash_index] = entry;
     } else {
-        // Collision - add to the beginning of the linked list
-        // Check if client_id already exists and update it instead
+        // Collision - update in place if client_id already exists,
+        // otherwise append the new entry at the tail of the chain.
         ClientUsernameEntry *current = username_hash[hash_index];
-        ClientUsernameEntry *prev = NULL;
-        
-        while (current != NULL) {
+
+        for (;;) {
             if (current->client_id == client_id) {
                 // Client ID already exists - update the entry
                 ValkeyModule_Free(current->username);  // Free the old username
@@ -1458,14 +1457,13 @@ void storeClientInfo(uint64_t client_id, const char *username, const char *ip_ad
                 ValkeyModule_Free(entry);  
                 return;
             }
-            prev = current;
+            if (current->next == NULL) {
+                break;
+            }
             current = current->next;
         }
-        
-        // Add new entry to the end of the list.
-        // prev is non-NULL: the bucket head is non-NULL here, so the loop ran at least once.
-        // cppcheck-suppress nullPointer
-        prev->next = entry;
+
+        current->next = entry;
     }
 }
 

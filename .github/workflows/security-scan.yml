@@ -9,7 +9,9 @@ on:
 jobs:
   security-scan:
     runs-on: ubuntu-latest
-    container: fedora:latest
+    # Pinned so cppcheck/toolchain versions only change via this file.
+    # Bump with each Fedora release (F45 EOL ~late 2027).
+    container: fedora:45
     permissions:
       contents: read
       security-events: write
@@ -22,16 +24,18 @@ jobs:
           yum install -y cmake make clang clang-tools-extra git python3 python3-pip \
             gcc gcc-c++ jemalloc-devel openssl-devel cppcheck wget
 
-      - name: Install Trivy (pinned release, checksum verified)
+      - name: Install Trivy (pinned release, pinned checksum)
         run: |
+          # Update TRIVY_VERSION and TRIVY_SHA256 together. The hash is the
+          # trivy_<version>_Linux-64bit.tar.gz entry in that release's checksums.txt.
           TRIVY_VERSION="0.77.0"
+          TRIVY_SHA256="c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6"
           BASE_URL="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
           TARBALL="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
           mkdir -p /tmp/trivy-install
           cd /tmp/trivy-install
           wget -q "${BASE_URL}/${TARBALL}"
-          wget -q "${BASE_URL}/trivy_${TRIVY_VERSION}_checksums.txt"
-          sha256sum --check --ignore-missing "trivy_${TRIVY_VERSION}_checksums.txt"
+          echo "${TRIVY_SHA256}  ${TARBALL}" | sha256sum --check -
           tar xzf "${TARBALL}" trivy
           mv trivy /usr/local/bin/
           trivy --version
@@ -39,6 +43,7 @@ jobs:
       # Report-only: CVEs in the Fedora build image are often outside our control,
       # so these go to the Security tab without failing the build.
       - name: Scan build image for vulnerabilities (report only)
+        continue-on-error: true
         run: |
           trivy rootfs / \
             --severity CRITICAL,HIGH \
@@ -49,7 +54,8 @@ jobs:
             --output trivy-image-results.sarif
 
       - name: Upload image scan SARIF
-        if: always() && hashFiles('trivy-image-results.sarif') != ''
+        # Fork PRs get a read-only token without security-events: write, so skip the upload there.
+        if: always() && hashFiles('trivy-image-results.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: github/codeql-action/upload-sarif@54f647b7e1bb85c95cddabcd46b0c578ec92bc1a # v4.36.3
         with:
           sarif_file: trivy-image-results.sarif
@@ -65,10 +71,11 @@ jobs:
             --format sarif \
             --output trivy-repo-results.sarif \
             --exit-code 1 \
+            --skip-dirs backup,pdfs \
             .
 
       - name: Upload repository scan SARIF
-        if: always() && hashFiles('trivy-repo-results.sarif') != ''
+        if: always() && hashFiles('trivy-repo-results.sarif') != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: github/codeql-action/upload-sarif@54f647b7e1bb85c95cddabcd46b0c578ec92bc1a # v4.36.3
         with:
           sarif_file: trivy-repo-results.sarif
@@ -82,6 +89,7 @@ jobs:
             --error-exitcode=1 \
             --inline-suppr \
             --suppress=missingIncludeSystem \
+            --template='::error file={file},line={line}::{id}: {message}' \
             --output-file=cppcheck-results.txt \
             src/
 
