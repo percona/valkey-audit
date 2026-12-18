@@ -39,6 +39,7 @@
 #define RESULT_MODE_FAILURES 1  // Subscribe to failure events only (zero success overhead)
 
 #define AUDIT_LOG_BUFFER_SIZE (1*1024*1024)   // 1MB buffer
+#define AUDIT_ENTRY_MAX 4096                  // max formatted entry, incl. newline + NUL
 #define AUDIT_LOG_FLUSH_INTERVAL 1000         // Flush every 1000ms
 
 // User-defined command storage

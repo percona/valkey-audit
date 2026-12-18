@@ -910,24 +910,16 @@ static size_t circularBufferRead(char *dest, size_t max_len) {
     return to_read;
 }
 
-void writeAuditLog(const char *format, ...) {
-    if (!config.enabled || !config.protocol_ready || !format) {
+// Queue one formatted entry of `len` bytes. `message` must have room for two
+// more bytes (newline + NUL) at message[len].
+static void writeAuditEntry(char *message, size_t len) {
+    if (!config.enabled || !config.protocol_ready || len == 0) {
         return;
     }
-    
-    audit_metrics_inc_event(); 
-    
-    /* Format message */
-    va_list args;
-    char message[4096];
-    
-    /* Format message */
-    va_start(args, format);
-    vsnprintf(message, sizeof(message) - 2, format, args);
-    va_end(args);
-    
+
+    audit_metrics_inc_event();
+
     /* Add newline if needed */
-    size_t len = strlen(message);
     if (message[len-1] != '\n') {
         message[len] = '\n';
         message[len+1] = '\0';
@@ -990,13 +982,28 @@ void writeAuditLog(const char *format, ...) {
     pthread_mutex_unlock(&config.log_mutex);
 }
 
-static void formatEventText(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
+void writeAuditLog(const char *format, ...) {
+    if (!config.enabled || !config.protocol_ready || !format) {
+        return;
+    }
+
+    va_list args;
+    char message[AUDIT_ENTRY_MAX];
+
+    va_start(args, format);
+    vsnprintf(message, sizeof(message) - 2, format, args);
+    va_end(args);
+
+    writeAuditEntry(message, strlen(message));
+}
+
+static int formatEventText(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
     time_t now = time(NULL);
     struct tm *tm_info = localtime(&now);
     char timestamp[26];
     strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", tm_info);
 
-    snprintf(buffer, size, "[%s] [%s] %s result=%s duration_us=%lld keys_modified=%lld client_id=%llu username=%s client_ip=%s:%d server_hostname=%s%s%s%s%s",
+    return snprintf(buffer, size, "[%s] [%s] %s result=%s duration_us=%lld keys_modified=%lld client_id=%llu username=%s client_ip=%s:%d server_hostname=%s%s%s%s%s",
              timestamp, category, command, flag, duration_us, dirty, client_id, username, client_ip, client_port, server_hostname,
              (command_args && *command_args) ? " " : "",
              (command_args && *command_args) ? command_args : "",
@@ -1004,18 +1011,18 @@ static void formatEventText(char *buffer, size_t size, const char *category, con
              (error && *error) ? error : "");
 }
 
-static void formatEventJson(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
+static int formatEventJson(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
     time_t now = time(NULL);
     struct tm *tm_info = localtime(&now);
     char timestamp[26];
     strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", tm_info);
 
-    snprintf(buffer, size,
+    return snprintf(buffer, size,
         "{\"timestamp\":\"%s\",\"category\":\"%s\",\"command\":\"%s\",\"command_args\":\"%s\",\"result\":\"%s\",\"duration_us\":%lld,\"keys_modified\":%lld,\"client_id\":%llu,\"username\":\"%s\",\"client_ip\":\"%s\",\"client_port\":%d,\"server_hostname\":\"%s\",\"error\":\"%s\"}",
         timestamp, category, command, command_args ? command_args : "", flag, duration_us, dirty, client_id, username, client_ip, client_port, server_hostname, error ? error : "");
 }
 
-static void formatEventCsv(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
+static int formatEventCsv(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
     time_t now = time(NULL);
     struct tm *tm_info = localtime(&now);
     char timestamp[26];
@@ -1043,29 +1050,43 @@ static void formatEventCsv(char *buffer, size_t size, const char *category, cons
         *dst = '\0';
     }
 
-    snprintf(buffer, size, "%s,%s,%s,%s,%s,%lld,%lld,%llu,%s,%s,%d,%s,%s",
+    return snprintf(buffer, size, "%s,%s,%s,%s,%s,%lld,%lld,%llu,%s,%s,%d,%s,%s",
              timestamp, category, command, escaped_args, flag, duration_us, dirty, client_id, username, client_ip, client_port, server_hostname, escaped_error);
 }
 
 static void logAuditEventFull(const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, int flag, long long duration_us, long long dirty, const char *error) {
-    char buffer[4096];
+    if (!config.enabled || !config.protocol_ready) {
+        return;
+    }
+
+    char buffer[AUDIT_ENTRY_MAX];
     const char* flag_texts[] = {"FAILURE", "SUCCESS", "ATTEMPT", "EXECUTE", "ERROR", "DEBUG"};
     const char* flag_text = flag_texts[flag];
+    int n;
 
     switch(config.format) {
         case FORMAT_JSON:
-            formatEventJson(buffer, sizeof(buffer), category, command, command_args, client_id, username, client_ip, client_port, flag_text, duration_us, dirty, error);
+            n = formatEventJson(buffer, sizeof(buffer), category, command, command_args, client_id, username, client_ip, client_port, flag_text, duration_us, dirty, error);
             break;
         case FORMAT_CSV:
-            formatEventCsv(buffer, sizeof(buffer), category, command, command_args, client_id, username, client_ip, client_port, flag_text, duration_us, dirty, error);
+            n = formatEventCsv(buffer, sizeof(buffer), category, command, command_args, client_id, username, client_ip, client_port, flag_text, duration_us, dirty, error);
             break;
         case FORMAT_TEXT:
         default:
-            formatEventText(buffer, sizeof(buffer), category, command, command_args, client_id, username, client_ip, client_port, flag_text, duration_us, dirty, error);
+            n = formatEventText(buffer, sizeof(buffer), category, command, command_args, client_id, username, client_ip, client_port, flag_text, duration_us, dirty, error);
             break;
     }
+    if (n <= 0) {
+        return;
+    }
 
-    writeAuditLog("%s", buffer);
+    // Same cap the former writeAuditLog("%s", buffer) pass applied
+    // (vsnprintf into sizeof - 2), so output is unchanged.
+    size_t len = (size_t)n;
+    if (len > sizeof(buffer) - 3) {
+        len = sizeof(buffer) - 3;
+    }
+    writeAuditEntry(buffer, len);
 }
 
 static void logAuditEvent(const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, int flag) {
