@@ -67,6 +67,7 @@ void audit_metrics_reset(void) {
     g_metrics.total_errors = 0;
     g_metrics.exclusion_hits = 0;
     g_metrics.writer_wakeups = 0;
+    g_metrics.writer_batches = 0;
 
     // Reset start time for uptime calculation
     g_metrics.start_time = time(NULL);
@@ -129,6 +130,8 @@ void AuditInfoFunc(ValkeyModuleInfoCtx *ctx, int for_crash_report) {
     // === Audit Buffer ===
     ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_writer_wakeups",
                                        __atomic_load_n(&g_metrics.writer_wakeups, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_writer_batches",
+                                       __atomic_load_n(&g_metrics.writer_batches, __ATOMIC_RELAXED));
 
     // === Hash Table Statistics (from snapshot) ===
     ValkeyModule_InfoAddFieldLongLong(ctx, "hash_table_size", filter_stats.hash_table_size);

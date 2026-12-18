@@ -126,6 +126,37 @@ class WritePathTestBase(unittest.TestCase):
             time.sleep(interval)
         return predicate()
 
+    def _tcp_sink(self):
+        """Listener with a tiny receive buffer; returns (listener, port)."""
+        lsock = socket.socket()
+        lsock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        lsock.bind(("127.0.0.1", 0))
+        lsock.listen(1)
+        self.addCleanup(lsock.close)
+        return lsock, lsock.getsockname()[1]
+
+    def _tcp_config(self, port, extra=()):
+        # audit.tcp_host/tcp_port too: the tcp_port default otherwise overrides
+        # the port given in audit.protocol when configs load.
+        return self._config(protocol=f"tcp 127.0.0.1:{port}",
+                            extra=[f"audit.tcp_host 127.0.0.1", f"audit.tcp_port {port}",
+                                   "audit.tcp_timeout_ms 60000", *extra])
+
+    @staticmethod
+    def _recv_until(conn, predicate, timeout=30):
+        conn.settimeout(0.5)
+        data = bytearray()
+        deadline = time.time() + timeout
+        while time.time() < deadline and not predicate(data):
+            try:
+                chunk = conn.recv(1 << 20)
+            except socket.timeout:
+                continue
+            if not chunk:
+                break
+            data += chunk
+        return data.decode()
+
     def _commands_audited(self):
         self.client.set("__probe__", "1")
         if not self._wait_for(lambda: " set result=" in _read(self.audit_log)
@@ -321,6 +352,58 @@ class SyslogSplittingTests(WritePathTestBase):
         self.assertEqual(bad[:3], [], f"{len(bad)} of {len(messages)} messages are not one whole entry")
         sets = [m for m in messages if " set result=" in m and " key=sys" in m]
         self.assertEqual(len(sets), n)
+
+
+class BatchedWriteTests(WritePathTestBase):
+    """Item 5: the writer drains the backlog in batches of audit.write_batch_size."""
+
+    def test_write_batch_size_config(self):
+        client = self._start(self._config())
+        cfg = "audit.write_batch_size"
+        self.assertEqual(int(client.config_get(cfg)[cfg]), 256 * 1024)
+        client.config_set(cfg, "1mb")
+        self.assertEqual(int(client.config_get(cfg)[cfg]), 1024 * 1024)
+        for bad in ("4kb", "65mb", "lots"):
+            with self.subTest(value=bad), self.assertRaises(redis.exceptions.ResponseError):
+                client.config_set(cfg, bad)
+        self.assertEqual(int(client.config_get(cfg)[cfg]), 1024 * 1024)
+
+    def _drain_backlog(self, batch_size, n=8000):
+        """Queue ~2 MB while the TCP receiver is stalled, then let it read.
+        Returns (received text, batches used to drain the backlog)."""
+        lsock, lport = self._tcp_sink()
+        client = self._start(self._tcp_config(lport, [f"audit.write_batch_size {batch_size}"]))
+        lsock.settimeout(10)
+        conn, _ = lsock.accept()                         # module connects at startup
+        self.addCleanup(conn.close)
+
+        pipe = client.pipeline(transaction=False)
+        for i in range(n):
+            pipe.set(f"bk{i:05d}", "p" * 200)
+        pipe.execute()
+        time.sleep(0.5)                                  # writer is blocked in send
+        batches0 = client.info("audit")["audit_buffer_writer_batches"]
+
+        last = f"key=bk{n - 1:05d} "
+        text = self._recv_until(conn, lambda d: last.encode() in d)
+        self.assertIn(last, text, "not all entries arrived")
+        time.sleep(0.2)
+        batches = client.info("audit")["audit_buffer_writer_batches"] - batches0
+
+        lines = text.splitlines(keepends=True)
+        for line in lines:
+            self.assertTrue(line.endswith("\n"))
+        keys = [l.split(" key=")[1].split(" ")[0] for l in lines if " key=bk" in l]
+        self.assertEqual(keys, [f"bk{i:05d}" for i in range(n)])   # all, in order
+        return text, batches
+
+    def test_large_batch_drains_backlog_in_few_writes(self):
+        _, batches = self._drain_backlog("1mb")
+        self.assertLessEqual(batches, 6, f"{batches} batches for ~2 MB with 1 MB batches")
+
+    def test_small_batch_needs_many_writes(self):
+        _, batches = self._drain_backlog("8kb")
+        self.assertGreaterEqual(batches, 100, f"{batches} batches for ~2 MB with 8 KB batches")
 
 
 if __name__ == "__main__":

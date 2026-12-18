@@ -1111,8 +1111,8 @@ class ValkeyAuditExcludedUsersTests(unittest.TestCase):
         config = self.redis_admin.execute_command("CONFIG GET AUDIT.*")
         
         # Check structure - Redis returns flat key-value pairs
-        self.assertEqual(len(config), 40,
-            f"Config should have 40 items (20 key-value pairs)\n"
+        self.assertEqual(len(config), 42,
+            f"Config should have 42 items (21 key-value pairs)\n"
             f"Actual ({len(config)} items): {list(config[i] for i in range(0, len(config), 2))}")
         
         # Convert flat array to dictionary (every two elements form a key-value pair)

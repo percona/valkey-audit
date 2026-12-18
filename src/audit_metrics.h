@@ -40,6 +40,7 @@ typedef struct {
     uint64_t total_errors;      /**< Total write/send errors encountered */
     uint64_t exclusion_hits;    /**< Number of events excluded by rules */
     uint64_t writer_wakeups;    /**< Times the main thread signalled the writer thread */
+    uint64_t writer_batches;    /**< Batches the writer thread wrote out */
     
     // Protocol status array (indexed by protocol type)
     // Index 0 = FILE, Index 1 = SYSLOG, Index 2 = TCP
@@ -91,6 +92,10 @@ static inline void audit_metrics_inc_exclusion(void) {
 
 static inline void audit_metrics_inc_writer_wakeup(void) {
     __atomic_fetch_add(&g_metrics.writer_wakeups, 1, __ATOMIC_RELAXED);
+}
+
+static inline void audit_metrics_inc_writer_batch(void) {
+    __atomic_fetch_add(&g_metrics.writer_batches, 1, __ATOMIC_RELAXED);
 }
 
 /**

@@ -66,6 +66,7 @@ Available parameters:
 | `audit.tcp_reconnect_on_failure` | boolean | yes \| no | yes | Automatic reconnect to TCP destination on failure. |
 | `audit.ignore_internal_clients` | boolean | yes \| no | yes | Do not audit internal clients like replication clients. |
 | `audit.custom_category` | string | | | Define custom event category for auditing, see [Excluding commands through a custom category](#excluding-commands-through-a-custom-category). |
+| `audit.write_batch_size` | memory | 8kb - 64mb | 256kb | Most bytes the writer thread takes from the audit buffer per write. The writer drains the whole backlog up to this size in one `writev` (file, TCP) or one pass of syslog calls. |
 | `audit.exclude_commands` | string | | | [Exclude specific commands from audit log](#exclude-specific-commands-from-audit-log) |
 | `audit.prefix_filter` | string | | | [Exclude commands by prefix](#exclude-commands-by-prefix) |
 

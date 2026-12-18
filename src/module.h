@@ -41,6 +41,11 @@
 #define AUDIT_LOG_BUFFER_SIZE (1*1024*1024)   // 1MB buffer
 #define AUDIT_ENTRY_MAX 4096                  // max formatted entry, incl. newline + NUL
 #define AUDIT_WAKE_FILL_DIVISOR 4             // also wake the writer at 25% fill
+
+// audit.write_batch_size: most bytes the writer takes from the ring per write
+#define AUDIT_WRITE_BATCH_DEFAULT (256LL * 1024)
+#define AUDIT_WRITE_BATCH_MIN     (8LL * 1024)          // > largest entry
+#define AUDIT_WRITE_BATCH_MAX     (64LL * 1024 * 1024)
 #define AUDIT_LOG_FLUSH_INTERVAL 1000         // Flush every 1000ms
 
 // User-defined command storage
@@ -62,6 +67,7 @@ typedef struct AuditConfig {
     int always_audit_config;
     int ignore_internal_clients; // New flag to ignore internal clients
     int command_result_mode;        // RESULT_MODE_ALL or RESULT_MODE_FAILURES
+    size_t write_batch_size;        // max bytes per writer batch (atomic access)
 
     /* TCP-specific settings */
     char *tcp_host;
