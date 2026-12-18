@@ -41,6 +41,7 @@
 #define AUDIT_LOG_BUFFER_SIZE (1*1024*1024)   // 1MB buffer
 #define AUDIT_ENTRY_MAX 4096                  // max formatted entry, incl. newline + NUL
 #define AUDIT_WAKE_FILL_DIVISOR 4             // also wake the writer at 25% fill
+#define AUDIT_DROP_WARN_INTERVAL 10           // seconds between "buffer full" warnings
 
 // audit.write_batch_size: most bytes the writer takes from the ring per write
 #define AUDIT_WRITE_BATCH_DEFAULT (256LL * 1024)

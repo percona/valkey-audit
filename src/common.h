@@ -30,8 +30,17 @@ typedef struct {
     uint64_t user_command_lookups;
 } AuditRuntimeStats;
 
+// Circular buffer snapshot (audit.buffer_size)
+typedef struct {
+    uint64_t size;  // configured buffer size in bytes
+    uint64_t used;  // bytes waiting for the writer thread
+} AuditBufferStats;
+
 // Function to get snapshot stats
 AuditFilterStats getAuditFilterStats(void);
+
+// Buffer size and current fill level, read under the buffer lock
+AuditBufferStats getAuditBufferStats(void);
 
 // Expose the runtime stats for metrics to read
 AuditRuntimeStats getAuditRuntimeStats(void);

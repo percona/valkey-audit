@@ -253,5 +253,143 @@ class AuditBufferSizeTest(unittest.TestCase):
         self.assertIn(self.RANGE_ERROR, log)
 
 
+    # ---- INFO audit buffer metrics ---------------------------------------
+
+    def test_info_reports_buffer_metrics(self):
+        client = self._start_server(self._write_config(buffer_size="2mb"))
+        info = self._audit_info(client)
+        for field in ("audit_buffer_size", "audit_buffer_used_bytes",
+                      "audit_buffer_peak_used_bytes", "audit_buffer_dropped_events",
+                      "audit_buffer_dropped_bytes"):
+            self.assertIn(field, info)
+            self.assertIsInstance(info[field], int, field)
+        self.assertEqual(info["audit_buffer_size"], 2 * MB)
+        self.assertLessEqual(info["audit_buffer_used_bytes"], 2 * MB)
+        self.assertEqual(info["audit_buffer_dropped_events"], 0)
+        self.assertEqual(info["audit_buffer_dropped_bytes"], 0)
+
+    def test_peak_usage_rises_with_traffic(self):
+        client = self._start_server(self._write_config(buffer_size="1mb"))
+        self._churn_connections(50)
+        self.assertGreaterEqual(self._wait_for_audit_lines("CONNECTION", 50), 50)
+
+        info = self._audit_info(client)
+        self.assertGreater(info["audit_buffer_peak_used_bytes"], 0)
+        self.assertLessEqual(info["audit_buffer_peak_used_bytes"], 1 * MB)
+        self.assertEqual(info["audit_buffer_dropped_events"], 0)
+
+    def test_drops_are_counted_when_writer_is_stalled(self):
+        """A TCP destination that never reads stalls the writer thread.
+
+        The writer blocks in send() for up to tcp_timeout_ms, the 64KB buffer
+        fills, and further audit lines are dropped and counted.
+        """
+        sink = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sink.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)  # keep in-flight data small
+        sink.bind(("127.0.0.1", 0))
+        sink.listen(1)
+        sink_port = sink.getsockname()[1]
+        accepted = []
+
+        def accept_and_never_read():
+            try:
+                conn, _ = sink.accept()
+                accepted.append(conn)
+            except OSError:
+                pass
+
+        acceptor = threading.Thread(target=accept_and_never_read, daemon=True)
+        acceptor.start()
+        try:
+            conf = self._write_config(
+                buffer_size="64kb",
+                extra_lines=(
+                    f"audit.protocol tcp 127.0.0.1:{sink_port}",
+                    # Also set host/port explicitly: when configs load, the
+                    # tcp_host/tcp_port defaults (127.0.0.1:514) otherwise
+                    # override the port given in audit.protocol.
+                    "audit.tcp_host 127.0.0.1",
+                    f"audit.tcp_port {sink_port}",
+                    "audit.tcp_timeout_ms 60000",
+                ),
+            )
+            client = self._start_server(conf)
+
+            # Far more audit data than the 64KB buffer plus socket buffers hold.
+            info = self._audit_info(client)
+            for _ in range(20):
+                self._churn_connections(250)
+                info = self._audit_info(client)
+                if info["audit_buffer_dropped_events"] > 0:
+                    break
+
+            self.assertTrue(accepted, "module never connected to the TCP sink")
+            self.assertGreater(info["audit_buffer_dropped_events"], 0)
+            self.assertGreater(info["audit_buffer_dropped_bytes"], 0)
+            # Drops still count as errors, as before.
+            self.assertGreaterEqual(info["audit_total_errors"], info["audit_buffer_dropped_events"])
+            # The buffer is (nearly) full: less than one audit line of space left.
+            self.assertGreater(info["audit_buffer_used_bytes"], 64 * KB - 4096)
+            self.assertGreater(info["audit_buffer_peak_used_bytes"], 64 * KB - 4096)
+            self.assertLessEqual(info["audit_buffer_peak_used_bytes"], 64 * KB)
+
+            # Rate-limited warning: logged, but far fewer times than drops.
+            warnings = self._server_log_text().count("Audit buffer full: dropped")
+            self.assertGreaterEqual(warnings, 1)
+            self.assertLess(warnings, info["audit_buffer_dropped_events"])
+
+            # Entries are dropped whole: everything that does reach the sink
+            # is complete lines.
+            conn = accepted[0]
+            conn.settimeout(1.0)
+            data = bytearray()
+            while True:
+                try:
+                    chunk = conn.recv(1 << 20)
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                data += chunk
+            lines = data.decode().split("\n")
+            self.assertEqual(lines[-1], "", "received data does not end with a newline")
+            for line in lines[:-1]:
+                self.assertRegex(line, r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] \[\w+\] \S+ .*server_hostname=")
+        finally:
+            # Closing the sink makes the blocked send() fail, so the server can stop.
+            for conn in accepted:
+                conn.close()
+            sink.close()
+
+    def test_drop_warning_is_rate_limited(self):
+        """Many drops within the interval give one warning."""
+        sink = socket.socket()
+        sink.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        sink.bind(("127.0.0.1", 0))
+        sink.listen(1)
+        port = sink.getsockname()[1]
+        accepted = []
+        threading.Thread(target=lambda: accepted.append(sink.accept()[0]), daemon=True).start()
+        try:
+            client = self._start_server(self._write_config(buffer_size="64kb", extra_lines=(
+                f"audit.protocol tcp 127.0.0.1:{port}", "audit.tcp_host 127.0.0.1",
+                f"audit.tcp_port {port}", "audit.tcp_timeout_ms 60000")))
+            t0 = time.time()
+            for _ in range(20):
+                self._churn_connections(250)
+                if self._audit_info(client)["audit_buffer_dropped_events"] > 100:
+                    break
+            elapsed = time.time() - t0
+            drops = self._audit_info(client)["audit_buffer_dropped_events"]
+            warnings = self._server_log_text().count("Audit buffer full: dropped")
+            self.assertGreater(drops, 100)
+            self.assertGreaterEqual(warnings, 1)
+            self.assertLessEqual(warnings, 1 + int(elapsed // 10))
+        finally:
+            for conn in accepted:
+                conn.close()
+            sink.close()
+
+
 if __name__ == "__main__":
     unittest.main()

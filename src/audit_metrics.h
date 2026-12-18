@@ -41,6 +41,11 @@ typedef struct {
     uint64_t exclusion_hits;    /**< Number of events excluded by rules */
     uint64_t writer_wakeups;    /**< Times the main thread signalled the writer thread */
     uint64_t writer_batches;    /**< Batches the writer thread wrote out */
+
+    // Circular buffer counters (see audit.buffer_size)
+    uint64_t buffer_peak_used;      /**< Highest buffer_used seen since start/reset */
+    uint64_t buffer_dropped_events; /**< Audit entries dropped because the buffer was full */
+    uint64_t buffer_dropped_bytes;  /**< Bytes of those entries */
     
     // Protocol status array (indexed by protocol type)
     // Index 0 = FILE, Index 1 = SYSLOG, Index 2 = TCP
@@ -96,6 +101,25 @@ static inline void audit_metrics_inc_writer_wakeup(void) {
 
 static inline void audit_metrics_inc_writer_batch(void) {
     __atomic_fetch_add(&g_metrics.writer_batches, 1, __ATOMIC_RELAXED);
+}
+
+/**
+ * @brief Record the buffer fill level after a write.
+ * Called with buffer_mutex held, so there is a single writer; a concurrent
+ * reset can at worst be overwritten by the next, still valid, peak.
+ */
+static inline void audit_metrics_update_buffer_peak(uint64_t used) {
+    if (used > __atomic_load_n(&g_metrics.buffer_peak_used, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&g_metrics.buffer_peak_used, used, __ATOMIC_RELAXED);
+    }
+}
+
+/**
+ * @brief Record an audit entry dropped because the buffer was full.
+ */
+static inline void audit_metrics_buffer_drop(uint64_t bytes) {
+    __atomic_fetch_add(&g_metrics.buffer_dropped_events, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_metrics.buffer_dropped_bytes, bytes, __ATOMIC_RELAXED);
 }
 
 /**

@@ -254,6 +254,22 @@ CONFIG SET audit.custom_category "admin:CONFIG,ACL,SAVE,BGSAVE"
 CONFIG SET audit.events "connections,auth,flushes,admin"
 ```
 
+### Monitoring the audit buffer
+
+Audit entries are queued in a buffer of `audit.buffer_size` bytes and written by a background thread. `INFO audit` reports:
+
+| Field | Meaning |
+|-------|---------|
+| `audit_buffer_size` | Configured buffer size in bytes |
+| `audit_buffer_used_bytes` | Bytes currently waiting to be written |
+| `audit_buffer_peak_used_bytes` | Highest fill level since startup |
+| `audit_buffer_dropped_events` | Audit entries dropped because the buffer was full |
+| `audit_buffer_dropped_bytes` | Bytes of those entries |
+| `audit_buffer_writer_wakeups` | Times the writer thread was woken |
+| `audit_buffer_writer_batches` | Batches the writer thread wrote |
+
+An entry that does not fit is dropped whole, never written in part. Drops also count in `audit_total_errors`, and the server log gets a warning on the first drop and then at most every 10 seconds. If `audit_buffer_peak_used_bytes` approaches `audit_buffer_size`, or entries are dropped, the destination is not keeping up: raise `audit.buffer_size` or check the destination.
+
 ## Manual Module Testing
 
 The project has a collection of scripts to start a Valkey server using docker-compose to easily test the module.

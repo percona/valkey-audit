@@ -69,6 +69,11 @@ void audit_metrics_reset(void) {
     g_metrics.writer_wakeups = 0;
     g_metrics.writer_batches = 0;
 
+    // Buffer counters; the peak restarts from zero and rises with the next write
+    __atomic_store_n(&g_metrics.buffer_peak_used, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_metrics.buffer_dropped_events, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_metrics.buffer_dropped_bytes, 0, __ATOMIC_RELAXED);
+
     // Reset start time for uptime calculation
     g_metrics.start_time = time(NULL);
     
@@ -127,7 +132,16 @@ void AuditInfoFunc(ValkeyModuleInfoCtx *ctx, int for_crash_report) {
         ValkeyModule_InfoAddFieldDouble(ctx, "error_rate_percent", 0.0);
     }
     
-    // === Audit Buffer ===
+    // === Audit Buffer (audit.buffer_size) ===
+    AuditBufferStats buffer_stats = getAuditBufferStats();
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_size", buffer_stats.size);
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_used_bytes", buffer_stats.used);
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_peak_used_bytes",
+                                       __atomic_load_n(&g_metrics.buffer_peak_used, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_dropped_events",
+                                       __atomic_load_n(&g_metrics.buffer_dropped_events, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_dropped_bytes",
+                                       __atomic_load_n(&g_metrics.buffer_dropped_bytes, __ATOMIC_RELAXED));
     ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_writer_wakeups",
                                        __atomic_load_n(&g_metrics.writer_wakeups, __ATOMIC_RELAXED));
     ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_writer_batches",

@@ -884,14 +884,13 @@ static size_t circularBufferWrite(const char *data, size_t len) {
         return 0;
     }
     
-    /* Check if buffer is full */
-    if (config.buffer_used == config.buffer_size) {
+    /* Whole entries only: an entry that does not fit is dropped by the
+     * caller rather than queued in part, which would leave a broken line. */
+    size_t available = config.buffer_size - config.buffer_used;
+    if (len > available) {
         return 0;
     }
-    
-    /* Calculate available space */
-    size_t available = config.buffer_size - config.buffer_used;
-    size_t to_write = (len > available) ? available : len;
+    size_t to_write = len;
     
     /* Handle wrap-around if needed */
     if (config.buffer_head + to_write <= config.buffer_size) {
@@ -913,6 +912,7 @@ static size_t circularBufferWrite(const char *data, size_t len) {
     }
     
     config.buffer_used += to_write;
+    audit_metrics_update_buffer_peak(config.buffer_used);
     return to_write;
 }
 
@@ -968,6 +968,32 @@ static size_t wholeEntriesSegments(struct iovec iov[2], int *iovcnt) {
     return total;
 }
 
+// Count an entry dropped because the ring was full, and warn in the server
+// log: on the first drop, then at most once per AUDIT_DROP_WARN_INTERVAL
+// seconds with the drops since the last warning. Main thread only.
+static void noteBufferDrop(size_t len) {
+    static time_t last_warning = 0;
+    static uint64_t events_since = 0, bytes_since = 0;
+
+    audit_metrics_buffer_drop(len);
+    audit_metrics_inc_error();          /* drops have always counted as errors */
+    events_since++;
+    bytes_since += len;
+
+    time_t now = time(NULL);
+    if (last_warning == 0 || now - last_warning >= AUDIT_DROP_WARN_INTERVAL) {
+        ValkeyModule_Log(NULL, "warning",
+            "Audit buffer full: dropped %llu audit entries (%llu bytes) %s. "
+            "The audit destination is not keeping up; consider a larger audit.buffer_size. "
+            "INFO audit shows buffer_dropped_events.",
+            (unsigned long long)events_since, (unsigned long long)bytes_since,
+            last_warning == 0 ? "so far" : "since the last warning");
+        last_warning = now;
+        events_since = 0;
+        bytes_since = 0;
+    }
+}
+
 // Queue one formatted entry of `len` bytes. `message` must have room for two
 // more bytes (newline + NUL) at message[len].
 static void writeAuditEntry(char *message, size_t len) {
@@ -1005,10 +1031,8 @@ static void writeAuditEntry(char *message, size_t len) {
 
         pthread_mutex_unlock(&config.buffer_mutex);
         
-        /* If we couldn't write all data, log an error */
-        if (written < len) {
-            fprintf(stderr, "Audit log buffer full, discarded %zu bytes\n", len - written);
-            audit_metrics_inc_error();
+        if (written == 0) {
+            noteBufferDrop(len);
         }
     }
     
@@ -1162,6 +1186,22 @@ AuditRuntimeStats getAuditRuntimeStats(void) {
     stats.prefix_filter_matches = audit_filter_stats.prefix_filter_matches;
     stats.custom_category_matches = audit_filter_stats.custom_category_matches;
     stats.user_command_lookups = audit_filter_stats.user_command_lookups;
+    return stats;
+}
+
+// Buffer size and current fill level for INFO audit
+AuditBufferStats getAuditBufferStats(void) {
+    AuditBufferStats stats = {0};
+
+    stats.size = config.buffer_size;
+
+    // buffer_mutex is initialized together with the buffer in initAuditLog(),
+    // so only lock it once the buffer exists.
+    if (config.buffer != NULL) {
+        pthread_mutex_lock(&config.buffer_mutex);
+        stats.used = config.buffer_used;
+        pthread_mutex_unlock(&config.buffer_mutex);
+    }
     return stats;
 }
 
