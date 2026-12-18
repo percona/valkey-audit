@@ -73,7 +73,6 @@ typedef struct AuditConfig {
     int tcp_buffer_on_disconnect;
 
      /* Internal fields */
-     pthread_mutex_t log_mutex;     /* Mutex for thread safety */
      int tcp_socket;                /* Current TCP socket, -1 if not connected */
      int tcp_connected;             /* TCP connection state */
      time_t tcp_last_connect;       /* Last connection attempt time */

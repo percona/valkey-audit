@@ -236,5 +236,49 @@ class WriterSignallingTests(WritePathTestBase):
         self.assertEqual(written, n)
 
 
+class SingleLockTests(WritePathTestBase):
+    """Item 3: one lock (buffer_mutex) between the main thread and the writer."""
+
+    def _parallel_clients(self, io_threads):
+        client = self._start(self._config(extra=[f"io-threads {io_threads}"]))
+        self._commands_audited()
+        threads, per_thread, errors = 16, 500, []
+
+        def work(t):
+            try:
+                c = redis.Redis(host="127.0.0.1", port=self.port)
+                pipe = c.pipeline(transaction=False)
+                for i in range(per_thread):
+                    pipe.set(f"t{t}:k{i}", "v" * (i % 64))
+                pipe.execute()
+                c.close()
+            except Exception as e:  # pragma: no cover - reported below
+                errors.append(e)
+
+        workers = [threading.Thread(target=work, args=(t,)) for t in range(threads)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        self.assertEqual(errors, [])
+        self._stop()
+
+        seen = {}
+        for line in self._lines():
+            self.assertTrue(line.endswith("\n"))
+            self.assertRegex(line, r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] \[\w+\] ")
+            if " set result=" in line and " key=t" in line:
+                key = line.split(" key=")[1].split(" ")[0]
+                seen[key] = seen.get(key, 0) + 1
+        self.assertEqual(len(seen), threads * per_thread)
+        self.assertEqual(set(seen.values()), {1})
+
+    def test_parallel_clients_every_entry_written_once(self):
+        self._parallel_clients(io_threads=1)
+
+    def test_parallel_clients_with_io_threads(self):
+        self._parallel_clients(io_threads=4)
+
+
 if __name__ == "__main__":
     unittest.main()

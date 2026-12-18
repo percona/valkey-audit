@@ -495,7 +495,6 @@ static uint32_t getBuiltinCategoryForCommand(const char *cmd_str, size_t cmd_len
 // Helper functions for formatting and writing audit logs
 int initAuditLog(AuditConfig *config) {
     /* Initialize mutexes and condition variables */
-    pthread_mutex_init(&config->log_mutex, NULL);
     pthread_mutex_init(&config->buffer_mutex, NULL);
     pthread_cond_init(&config->buffer_cond, NULL);
     
@@ -543,7 +542,6 @@ void shutdownAuditLog(void) {
         closeTcp();
     }
     
-    pthread_mutex_destroy(&config.log_mutex);
     pthread_mutex_destroy(&config.buffer_mutex);
     pthread_cond_destroy(&config.buffer_cond);
     
@@ -936,9 +934,9 @@ static void writeAuditEntry(char *message, size_t len) {
         len++;
     }
     
-    /* Handle immediate output for unbuffered protocols */
-    pthread_mutex_lock(&config.log_mutex);
-    
+    /* Only the main thread queues entries (all callers are server event and
+     * auth callbacks), so buffer_mutex, shared with the writer thread, is the
+     * only lock needed here. */
     if (config.buffer_size == 0) {
         /* Unbuffered output */
         switch (config.protocol) {
@@ -995,7 +993,6 @@ static void writeAuditEntry(char *message, size_t len) {
         }
     }
     
-    pthread_mutex_unlock(&config.log_mutex);
 }
 
 void writeAuditLog(const char *format, ...) {
