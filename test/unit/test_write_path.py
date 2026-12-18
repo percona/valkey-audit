@@ -5,6 +5,7 @@ Each test starts its own server so configs that only apply at startup can be
 exercised. Set VALKEY_SERVER and AUDIT_MODULE_PATH to choose the binaries.
 """
 import json
+import re
 import os
 import shutil
 import socket
@@ -278,6 +279,48 @@ class SingleLockTests(WritePathTestBase):
 
     def test_parallel_clients_with_io_threads(self):
         self._parallel_clients(io_threads=4)
+
+
+class SyslogSplittingTests(WritePathTestBase):
+    """Item 4: each syslog message is exactly one audit entry."""
+
+    ENTRY_RE = r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] \[\w+\] \S+ result=\w+ .*server_hostname=\S+"
+
+    def _build_shim(self):
+        src = os.path.join(os.path.dirname(__file__), "helpers", "syslog_capture.c")
+        so = os.path.join(self.temp_dir, "syslog_capture.so")
+        cc = os.environ.get("CC", "cc")
+        try:
+            subprocess.run([cc, "-shared", "-fPIC", "-O2", "-o", so, src, "-lpthread", "-ldl"],
+                           check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError) as e:
+            self.skipTest(f"cannot build syslog capture shim: {e}")
+        return so
+
+    def test_entries_crossing_chunk_boundaries_stay_whole(self):
+        capture = os.path.join(self.temp_dir, "syslog.txt")
+        self.env["LD_PRELOAD"] = self._build_shim()
+        self.env["SYSLOG_CAPTURE_FILE"] = capture
+        client = self._start(self._config(protocol="syslog local0",
+                                          extra=["audit.payload_maxsize 1024"]))
+        self.client.set("__probe__", "1")
+        if not self._wait_for(lambda: " set result=" in _read(capture), timeout=1.5):
+            self.skipTest("server has no command result events (needs Valkey 9.1+)")
+
+        # Entries of many different lengths, pipelined so the writer drains
+        # full chunks and entries keep landing across chunk boundaries.
+        n = 3000
+        pipe = client.pipeline(transaction=False)
+        for i in range(n):
+            pipe.set(f"sys{i}", "p" * (i * 37 % 900))
+        pipe.execute()
+        self._stop()
+
+        messages = _read(capture).splitlines()
+        bad = [m for m in messages if "\x1f" in m or not re.match(self.ENTRY_RE, m)]
+        self.assertEqual(bad[:3], [], f"{len(bad)} of {len(messages)} messages are not one whole entry")
+        sets = [m for m in messages if " set result=" in m and " key=sys" in m]
+        self.assertEqual(len(sets), n)
 
 
 if __name__ == "__main__":

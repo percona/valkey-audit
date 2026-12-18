@@ -63,7 +63,9 @@ static int connectTcp(void);
 static int writeToTcp(const char *data, size_t len);
 static void closeTcp(void);
 static size_t circularBufferWrite(const char *data, size_t len);
-static size_t circularBufferRead(char *dest, size_t max_len);
+static size_t circularBufferPeek(char *dest, size_t max_len);
+static void circularBufferConsume(size_t len);
+static size_t wholeEntriesLength(const char *data, size_t len);
 
 static ClientUsernameEntry *username_hash[USERNAME_HASH_SIZE] = {0};
 
@@ -597,8 +599,12 @@ static void *auditLogWorker(void *arg) {
             break;
         }
         
-        /* Read data from circular buffer */
-        bytes_read = circularBufferRead(temp_buffer, sizeof(temp_buffer) - 1);
+        /* Take whole entries only: an entry that straddles the end of the
+         * chunk stays in the ring for the next pass, so it is never split
+         * across two writes (two syslog messages). */
+        bytes_read = circularBufferPeek(temp_buffer, sizeof(temp_buffer) - 1);
+        bytes_read = wholeEntriesLength(temp_buffer, bytes_read);
+        circularBufferConsume(bytes_read);
         pthread_mutex_unlock(&config.buffer_mutex);
         
         if (bytes_read > 0) {
@@ -886,36 +892,44 @@ static size_t circularBufferWrite(const char *data, size_t len) {
     return to_write;
 }
 
-// Read data from circular buffer
-static size_t circularBufferRead(char *dest, size_t max_len) {
+// Copy up to max_len bytes from the ring without consuming them.
+// Call with buffer_mutex held.
+static size_t circularBufferPeek(char *dest, size_t max_len) {
     if (!config.buffer || config.buffer_used == 0 || max_len == 0) {
         return 0;
     }
     
-    /* Calculate amount to read */
     size_t to_read = (max_len > config.buffer_used) ? config.buffer_used : max_len;
     
-    /* Handle wrap-around if needed */
     if (config.buffer_tail + to_read <= config.buffer_size) {
-        /* Simple case: no wrap-around */
         memcpy(dest, config.buffer + config.buffer_tail, to_read);
-        config.buffer_tail = (config.buffer_tail + to_read) % config.buffer_size;
     } else {
-        /* Wrap-around case */
         size_t first_chunk = config.buffer_size - config.buffer_tail;
-        size_t second_chunk = to_read - first_chunk;
-        
-        /* Read first chunk from end of buffer */
         memcpy(dest, config.buffer + config.buffer_tail, first_chunk);
-        
-        /* Read second chunk from beginning of buffer */
-        memcpy(dest + first_chunk, config.buffer, second_chunk);
-        
-        config.buffer_tail = second_chunk;
+        memcpy(dest + first_chunk, config.buffer, to_read - first_chunk);
     }
-    
-    config.buffer_used -= to_read;
     return to_read;
+}
+
+// Drop len bytes from the front of the ring. Call with buffer_mutex held.
+static void circularBufferConsume(size_t len) {
+    if (len > config.buffer_used) {
+        len = config.buffer_used;
+    }
+    config.buffer_tail = (config.buffer_tail + len) % config.buffer_size;
+    config.buffer_used -= len;
+}
+
+// Length of the leading whole entries (up to and including the last
+// newline) in data. If there is no newline at all, all of it, so a chunk
+// without one can never stall the writer.
+static size_t wholeEntriesLength(const char *data, size_t len) {
+    for (size_t i = len; i > 0; i--) {
+        if (data[i - 1] == '\n') {
+            return i;
+        }
+    }
+    return len;
 }
 
 // Queue one formatted entry of `len` bytes. `message` must have room for two
