@@ -840,6 +840,16 @@ static void closeTcp(void) {
     config.tcp_connected = 0;
 }
 
+// Should the writer thread be signalled after the ring grew from
+// used_before to used_after bytes? Call with buffer_mutex held.
+static inline int writerNeedsWakeup(size_t used_before, size_t used_after) {
+    if (used_before == 0) {
+        return 1;                                    /* empty -> non-empty */
+    }
+    size_t threshold = config.buffer_size / AUDIT_WAKE_FILL_DIVISOR;
+    return used_before < threshold && used_after >= threshold;
+}
+
 // Write data to circular buffer
 static size_t circularBufferWrite(const char *data, size_t len) {
     if (!config.buffer || len == 0) {
@@ -963,13 +973,19 @@ static void writeAuditEntry(char *message, size_t len) {
     } else {
         // Buffered output
         pthread_mutex_lock(&config.buffer_mutex);
+        size_t used_before = config.buffer_used;
         size_t written = circularBufferWrite(message, len);
-        
-        /* Signal worker thread that new data is available */
-        if (written > 0) {
+
+        /* The writer only sleeps while the ring is empty, so it only needs a
+         * wake-up when the ring goes from empty to non-empty. Also wake it
+         * when the ring crosses the fill threshold, in case it is sleeping
+         * on its timed backstop. Signalling on every entry costs a futex
+         * call per entry for nothing. */
+        if (written > 0 && writerNeedsWakeup(used_before, config.buffer_used)) {
             pthread_cond_signal(&config.buffer_cond);
+            audit_metrics_inc_writer_wakeup();
         }
-        
+
         pthread_mutex_unlock(&config.buffer_mutex);
         
         /* If we couldn't write all data, log an error */

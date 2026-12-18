@@ -40,6 +40,7 @@
 
 #define AUDIT_LOG_BUFFER_SIZE (1*1024*1024)   // 1MB buffer
 #define AUDIT_ENTRY_MAX 4096                  // max formatted entry, incl. newline + NUL
+#define AUDIT_WAKE_FILL_DIVISOR 4             // also wake the writer at 25% fill
 #define AUDIT_LOG_FLUSH_INTERVAL 1000         // Flush every 1000ms
 
 // User-defined command storage

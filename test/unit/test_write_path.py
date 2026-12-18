@@ -178,5 +178,63 @@ class EntryFormattingTests(WritePathTestBase):
         self.assertTrue(long_lines[0].endswith("\n"))
 
 
+class WriterSignallingTests(WritePathTestBase):
+    """Item 2: the writer is only signalled when it may be asleep."""
+
+    def _wakeups(self):
+        return self.client.info("audit")["audit_buffer_writer_wakeups"]
+
+    def test_lone_entry_is_written_without_waiting_for_the_backstop(self):
+        """An idle writer sleeps on a 1 s timed wait; an entry must wake it."""
+        client = self._start(self._config())
+        self._commands_audited()
+        worst = 0.0
+        for i in range(5):
+            time.sleep(1.2)                       # writer is idle and asleep
+            client.set(f"lone{i}", "v")
+            t0 = time.time()
+            self.assertTrue(self._wait_for(lambda: f"key=lone{i} " in _read(self.audit_log),
+                                           timeout=2, interval=0.002))
+            worst = max(worst, time.time() - t0)
+        self.assertLess(worst, 0.3, f"slowest delivery {worst:.3f}s")
+
+    def test_one_wakeup_per_entry_when_entries_are_spaced_out(self):
+        """With the writer idle between entries, each entry wakes it exactly once."""
+        client = self._start(self._config())
+        self._commands_audited()
+        time.sleep(0.3)
+        before = self._wakeups()     # this INFO is audited too: 1 entry
+        time.sleep(0.3)
+        for i in range(5):
+            client.set(f"spaced{i}", "v")
+            time.sleep(0.1)
+        after = self._wakeups()      # read before this INFO's own entry is queued
+        self.assertEqual(after - before, 1 + 5)
+
+    def test_burst_needs_far_fewer_wakeups_than_entries(self):
+        client = self._start(self._config())
+        self._commands_audited()
+        time.sleep(0.3)
+        info = client.info("audit")
+        events0, wake0 = info["audit_total_events"], info["audit_buffer_writer_wakeups"]
+
+        n = 20000
+        pipe = client.pipeline(transaction=False)
+        for i in range(n):
+            pipe.set(f"burst{i}", "v")
+        pipe.execute()
+        time.sleep(0.5)
+
+        info = client.info("audit")
+        events = info["audit_total_events"] - events0
+        wakeups = info["audit_buffer_writer_wakeups"] - wake0
+        self.assertGreaterEqual(events, n)
+        self.assertLess(wakeups, events / 2, f"{wakeups} wakeups for {events} entries")
+
+        self._stop()
+        written = sum(1 for l in self._lines() if " set result=" in l and "key=burst" in l)
+        self.assertEqual(written, n)
+
+
 if __name__ == "__main__":
     unittest.main()
