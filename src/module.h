@@ -48,6 +48,12 @@
 #define AUDIT_WRITE_BATCH_MAX     (64LL * 1024 * 1024)
 #define AUDIT_LOG_FLUSH_INTERVAL 1000         // Flush every 1000ms
 
+// audit.buffer_size: size of the circular buffer between the main thread and
+// the log writer thread. Startup-only (immutable) config.
+#define AUDIT_BUFFER_SIZE_DEFAULT (16LL * 1024 * 1024)    // 16MB
+#define AUDIT_BUFFER_SIZE_MIN     (64LL * 1024)           // 64KB: well above one 4KB audit line
+#define AUDIT_BUFFER_SIZE_MAX     (1024LL * 1024 * 1024)  // 1GB
+
 // User-defined command storage
 #define MAX_USER_COMMANDS 200
 

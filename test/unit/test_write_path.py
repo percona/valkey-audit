@@ -300,7 +300,7 @@ class SingleLockTests(WritePathTestBase):
             self.assertTrue(line.endswith("\n"))
             self.assertRegex(line, r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] \[\w+\] ")
             if " set result=" in line and " key=t" in line:
-                key = line.split(" key=")[1].split(" ")[0]
+                key = line.split(" key=")[1].split()[0]
                 seen[key] = seen.get(key, 0) + 1
         self.assertEqual(len(seen), threads * per_thread)
         self.assertEqual(set(seen.values()), {1})
@@ -328,23 +328,24 @@ class SyslogSplittingTests(WritePathTestBase):
             self.skipTest(f"cannot build syslog capture shim: {e}")
         return so
 
-    def test_entries_crossing_chunk_boundaries_stay_whole(self):
+    def _syslog_run(self, extra=(), chunk=None, n=3000):
         capture = os.path.join(self.temp_dir, "syslog.txt")
         self.env["LD_PRELOAD"] = self._build_shim()
         self.env["SYSLOG_CAPTURE_FILE"] = capture
         client = self._start(self._config(protocol="syslog local0",
-                                          extra=["audit.payload_maxsize 1024"]))
+                                          extra=["audit.payload_maxsize 1024", *extra]))
         self.client.set("__probe__", "1")
         if not self._wait_for(lambda: " set result=" in _read(capture), timeout=1.5):
             self.skipTest("server has no command result events (needs Valkey 9.1+)")
 
         # Entries of many different lengths, pipelined so the writer drains
         # full chunks and entries keep landing across chunk boundaries.
-        n = 3000
-        pipe = client.pipeline(transaction=False)
-        for i in range(n):
-            pipe.set(f"sys{i}", "p" * (i * 37 % 900))
-        pipe.execute()
+        chunk = chunk or n
+        for start in range(0, n, chunk):
+            pipe = client.pipeline(transaction=False)
+            for i in range(start, min(start + chunk, n)):
+                pipe.set(f"sys{i}", "p" * (i * 37 % 900))
+            pipe.execute()
         self._stop()
 
         messages = _read(capture).splitlines()
@@ -353,6 +354,26 @@ class SyslogSplittingTests(WritePathTestBase):
         sets = [m for m in messages if " set result=" in m and " key=sys" in m]
         self.assertEqual(len(sets), n)
 
+    def test_entries_crossing_chunk_boundaries_stay_whole(self):
+        self._syslog_run()
+
+    def test_entries_wrapping_around_a_small_ring_stay_whole(self):
+        """A 64 KB ring wraps every ~100 entries; wrapped entries are copied whole."""
+        self._syslog_run(extra=["audit.buffer_size 64kb"], chunk=20)
+
+    def test_file_output_with_a_small_ring_is_complete_and_ordered(self):
+        client = self._start(self._config(extra=["audit.buffer_size 64kb"]))
+        self._commands_audited()
+        n = 3000
+        for start in range(0, n, 20):
+            pipe = client.pipeline(transaction=False)
+            for i in range(start, start + 20):
+                pipe.set(f"ring{i:05d}", "p" * (i * 37 % 900))
+            pipe.execute()
+        self._stop()
+        keys = [l.split(" key=")[1].split()[0] for l in self._lines()
+                if " set result=" in l and " key=ring" in l]
+        self.assertEqual(keys, [f"ring{i:05d}" for i in range(n)])
 
 class BatchedWriteTests(WritePathTestBase):
     """Item 5: the writer drains the backlog in batches of audit.write_batch_size."""
@@ -393,7 +414,7 @@ class BatchedWriteTests(WritePathTestBase):
         lines = text.splitlines(keepends=True)
         for line in lines:
             self.assertTrue(line.endswith("\n"))
-        keys = [l.split(" key=")[1].split(" ")[0] for l in lines if " key=bk" in l]
+        keys = [l.split(" key=")[1].split()[0] for l in lines if " key=bk" in l]
         self.assertEqual(keys, [f"bk{i:05d}" for i in range(n)])   # all, in order
         return text, batches
 

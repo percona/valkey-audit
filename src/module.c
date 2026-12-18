@@ -44,7 +44,7 @@ static AuditConfig config = {
 
     /* Initialize fields that require runtime allocation to NULL/default values */
     .buffer = NULL,
-    .buffer_size = 16 * 1024 * 1024,  /* 16MB default */
+    .buffer_size = AUDIT_BUFFER_SIZE_DEFAULT,  /* audit.buffer_size; buffer allocated after LoadConfigs */
     .buffer_head = 0,
     .buffer_tail = 0,
     .buffer_used = 0,
@@ -62,7 +62,6 @@ static AuditConfig config = {
 // Forward declarations
 static void *auditLogWorker(void *arg);
 static int connectTcp(void);
-static int writeToTcp(const char *data, size_t len);
 static void closeTcp(void);
 static size_t circularBufferWrite(const char *data, size_t len);
 static void circularBufferConsume(size_t len);
@@ -836,46 +835,6 @@ static int connectTcp(void) {
     return -1;
 }
 
-// Write data to TCP connection
-static int writeToTcp(const char *data, size_t len) {
-    if (config.tcp_socket == -1) {
-        audit_metrics_set_status(AUDIT_PROTOCOL_TCP, AUDIT_STATUS_DISCONNECTED);
-        return -1;
-    }
-    
-    size_t total_sent = 0;
-    ssize_t sent;
-    
-    /* Set write timeout */
-    struct timeval timeout;
-    timeout.tv_sec = config.tcp_timeout_ms / 1000;
-    timeout.tv_usec = (config.tcp_timeout_ms % 1000) * 1000;
-    setsockopt(config.tcp_socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-    
-    /* Send data */
-    while (total_sent < len) {
-        sent = send(config.tcp_socket, data + total_sent, len - total_sent, 0);
-        
-        if (sent <= 0) {
-            if (errno == EINTR) {
-                continue;  /* Retry on interrupt */
-            }
-            
-            fprintf(stderr, "TCP send error: %s\n", strerror(errno));
-            audit_metrics_inc_error();
-            audit_metrics_set_status(AUDIT_PROTOCOL_TCP, AUDIT_STATUS_ERROR);
-
-            return -1;
-        }
-        
-        total_sent += sent;
-    }
-    
-    audit_metrics_set_status(AUDIT_PROTOCOL_TCP, AUDIT_STATUS_CONNECTED);
-
-    return 0;
-}
-
 // Send a batch to the TCP connection with writev.
 static int writevToTcp(struct iovec *iov, int iovcnt) {
     if (config.tcp_socket == -1) {
@@ -1027,40 +986,9 @@ static void writeAuditEntry(char *message, size_t len) {
     
     /* Only the main thread queues entries (all callers are server event and
      * auth callbacks), so buffer_mutex, shared with the writer thread, is the
-     * only lock needed here. */
-    if (config.buffer_size == 0) {
-        /* Unbuffered output */
-        switch (config.protocol) {
-            case AUDIT_PROTOCOL_FILE:
-                if (config.file_fd != -1) {
-                    ssize_t bytes_written = write(config.file_fd, message, len);
-                    if (bytes_written == -1) {
-                        // Only handle complete error - partial writes should result in complete error
-                        ValkeyModule_Log(NULL, "warning", "Audit: Error writing to audit log");
-                        audit_metrics_inc_error();  
-                    }
-                }
-                break;
-                
-            case AUDIT_PROTOCOL_SYSLOG:
-                /* Remove newline for syslog */
-                if (message[len-1] == '\n') {
-                    message[len-1] = '\0';
-                }
-                syslog(config.syslog_priority | config.syslog_facility, "%s", message);
-                break;
-                
-            case AUDIT_PROTOCOL_TCP:
-                if (config.tcp_connected) {
-                    int tcp_result = writeToTcp(message, len);
-                    if (tcp_result < 0) {
-                        audit_metrics_inc_error();
-                    }
-                }
-                break;
-        }
-    } else {
-        // Buffered output
+     * only lock needed here. All output goes through the ring buffer: the
+     * main thread never writes to the destination itself. */
+    {
         pthread_mutex_lock(&config.buffer_mutex);
         size_t used_before = config.buffer_used;
         size_t written = circularBufferWrite(message, len);
@@ -3082,20 +3010,33 @@ int setAuditTcpBufferOnDisconnect(const char *name, int new_val, void *privdata,
     }
 }
 
-ValkeyModuleString *getAuditBufferSize(const char *name, void *privdata) {
+// audit.buffer_size (numeric, immutable, accepts memory units such as 64mb)
+long long getAuditBufferSize(const char *name, void *privdata) {
     VALKEYMODULE_NOT_USED(name);
     VALKEYMODULE_NOT_USED(privdata);
-    
-    char size_str[32];
-    snprintf(size_str, sizeof(size_str), "%zu", config.buffer_size);
-    return ValkeyModule_CreateString(NULL, size_str, strlen(size_str));
+
+    return (long long)config.buffer_size;
 }
 
-int setAuditBufferSize(const char *name, ValkeyModuleString *new_val, void *privdata, ValkeyModuleString **err) {
+int setAuditBufferSize(const char *name, long long new_val, void *privdata, ValkeyModuleString **err) {
     VALKEYMODULE_NOT_USED(name);
-    VALKEYMODULE_NOT_USED(new_val);
     VALKEYMODULE_NOT_USED(privdata);
-    VALKEYMODULE_NOT_USED(err);
+
+    // The config is registered IMMUTABLE, so the server only calls this while
+    // the module loads, before initAuditLog() allocates the buffer. Refuse a
+    // change after that point rather than silently ignoring it.
+    if (config.buffer != NULL) {
+        const char *msg = "ERR audit.buffer_size can only be set at startup";
+        *err = ValkeyModule_CreateString(NULL, msg, strlen(msg));
+        return VALKEYMODULE_ERR;
+    }
+
+    // The server enforces AUDIT_BUFFER_SIZE_MIN..AUDIT_BUFFER_SIZE_MAX.
+    config.buffer_size = (size_t)new_val;
+
+    if (loglevel_debug) {
+        printf("Audit: buffer_size set to %zu\n", config.buffer_size);
+    }
 
     return VALKEYMODULE_OK;
 }
@@ -4321,14 +4262,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (audit_metrics_register_info(ctx) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;  
 
-    // Initialize audit logging system
-    if (initAuditLog(&config) != 0) {
-        ValkeyModule_Log(ctx, "warning", "Failed to initialize audit logging system");
-        // Clean up any resources and potentially return error
-        if (config.file_fd != -1) close(config.file_fd);
-        return VALKEYMODULE_ERR;
-    }
-    ValkeyModule_Log(ctx, "notice", "Audit logging system initialized successfully");
+    // The audit logging system (buffer + writer thread) is initialized after
+    // ValkeyModule_LoadConfigs, so audit.buffer_size from the config file applies.
 
     // Initialize new filter systems
     initPrefixFilters();
@@ -4575,15 +4510,16 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     }
 
-    // Register buffer size configuration
-    //if (ValkeyModule_RegisterNumericConfig(ctx, "buffer_size", config.buffer_size,
-    //       VALKEYMODULE_CONFIG_DEFAULT,
-    //       1024,         // Minimum 1KB
-    //       LLONG_MAX,    // Maximum value
-    //       getAuditBufferSize, setAuditBufferSize, 
-    //       NULL, NULL) == VALKEYMODULE_ERR) {
-    //    return VALKEYMODULE_ERR;
-    //}
+    // Register buffer size configuration. Startup-only: the buffer is allocated
+    // once, after ValkeyModule_LoadConfigs below.
+    if (ValkeyModule_RegisterNumericConfig(ctx, "buffer_size", AUDIT_BUFFER_SIZE_DEFAULT,
+           VALKEYMODULE_CONFIG_IMMUTABLE | VALKEYMODULE_CONFIG_MEMORY,
+           AUDIT_BUFFER_SIZE_MIN,
+           AUDIT_BUFFER_SIZE_MAX,
+           getAuditBufferSize, setAuditBufferSize,
+           NULL, NULL) == VALKEYMODULE_ERR) {
+        return VALKEYMODULE_ERR;
+    }
 
     // audit.exclude_commands
     if (ValkeyModule_RegisterStringConfig(ctx, "exclude_commands", "", 
@@ -4613,6 +4549,19 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_LoadConfigs(ctx) == VALKEYMODULE_ERR) {
         return VALKEYMODULE_ERR;
     }
+
+    // Initialize audit logging system now that audit.buffer_size is final.
+    // Nothing writes audit events before this: the event callbacks are
+    // registered below.
+    if (initAuditLog(&config) != 0) {
+        ValkeyModule_Log(ctx, "warning", "Failed to initialize audit logging system");
+        // Clean up any resources and potentially return error
+        if (config.file_fd != -1) close(config.file_fd);
+        return VALKEYMODULE_ERR;
+    }
+    ValkeyModule_Log(ctx, "notice",
+                     "Audit logging system initialized successfully (buffer_size=%zu)",
+                     config.buffer_size);
     
     // Register the AUDITUSERS command separately (keeping it as a top-level command)
     if (ValkeyModule_CreateCommand(ctx, "auditusers", 
