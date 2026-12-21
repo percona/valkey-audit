@@ -45,9 +45,9 @@ static AuditConfig config = {
     /* Initialize fields that require runtime allocation to NULL/default values */
     .buffer = NULL,
     .buffer_size = AUDIT_BUFFER_SIZE_DEFAULT,  /* audit.buffer_size; buffer allocated after LoadConfigs */
-    .buffer_head = 0,
-    .buffer_tail = 0,
-    .buffer_used = 0,
+    .buffer_written = 0,
+    .buffer_read = 0,
+    .writer_sleeping = 0,
     .file_fd = -1,
     .tcp_socket = -1,
     .tcp_connected = 0,
@@ -64,8 +64,7 @@ static void *auditLogWorker(void *arg);
 static int connectTcp(void);
 static void closeTcp(void);
 static size_t circularBufferWrite(const char *data, size_t len);
-static void circularBufferConsume(size_t len);
-static int circularBufferSegments(size_t len, struct iovec iov[2]);
+static int circularBufferSegments(uint64_t pos, size_t len, struct iovec iov[2]);
 static size_t wholeEntriesSegments(struct iovec iov[2], int *iovcnt);
 static int writevToTcp(struct iovec *iov, int iovcnt);
 static void writeBatch(struct iovec *iov, int iovcnt, size_t len);
@@ -526,7 +525,7 @@ int initAuditLog(AuditConfig *config) {
 void shutdownAuditLog(void) {
     /* Signal worker thread to exit */
     pthread_mutex_lock(&config.buffer_mutex);
-    config.shutdown_flag = 1;
+    __atomic_store_n(&config.shutdown_flag, 1, __ATOMIC_SEQ_CST);
     pthread_cond_signal(&config.buffer_cond);
     pthread_mutex_unlock(&config.buffer_mutex);
     
@@ -585,40 +584,47 @@ static void *auditLogWorker(void *arg) {
     while (1) {
         struct iovec iov[2];
         int iovcnt;
-        size_t batch_len;
+        uint64_t read_pos = __atomic_load_n(&config.buffer_read, __ATOMIC_RELAXED);
+        size_t used = (size_t)(__atomic_load_n(&config.buffer_written, __ATOMIC_ACQUIRE) - read_pos);
 
-        /* Wait for data or shutdown signal */
-        pthread_mutex_lock(&config.buffer_mutex);
-        while (config.buffer_used == 0 && !config.shutdown_flag) {
-            /* Wait with a timeout of 1 second */
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += 1;
-            pthread_cond_timedwait(&config.buffer_cond, &config.buffer_mutex, &ts);
-        }
-
-        /* Check for shutdown */
-        if (config.shutdown_flag && config.buffer_used == 0) {
+        if (used == 0) {
+            if (__atomic_load_n(&config.shutdown_flag, __ATOMIC_SEQ_CST)) {
+                break;
+            }
+            /* Say we are going to sleep, then look again. The main thread
+             * publishes bytes and then reads writer_sleeping, both SEQ_CST,
+             * so at least one side sees the other: either we see the new
+             * bytes here, or it sees the flag and signals. Holding
+             * buffer_mutex from the check to the wait means that signal
+             * cannot arrive in between. The 1 s timeout is a backstop. */
+            pthread_mutex_lock(&config.buffer_mutex);
+            __atomic_store_n(&config.writer_sleeping, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&config.buffer_written, __ATOMIC_SEQ_CST) == read_pos &&
+                !__atomic_load_n(&config.shutdown_flag, __ATOMIC_SEQ_CST)) {
+                struct timespec ts;
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_sec += 1;
+                pthread_cond_timedwait(&config.buffer_cond, &config.buffer_mutex, &ts);
+            }
+            __atomic_store_n(&config.writer_sleeping, 0, __ATOMIC_SEQ_CST);
             pthread_mutex_unlock(&config.buffer_mutex);
-            break;
+            continue;
         }
 
-        /* Take the backlog, up to audit.write_batch_size, as whole entries.
-         * The bytes are written straight from the ring without the lock:
-         * producers only write into free space and never touch
-         * [tail, tail + batch_len) until it is consumed below. */
+        /* Take the backlog, up to audit.write_batch_size, as whole entries,
+         * and write it straight from the ring: the main thread only writes
+         * into free space, and [read_pos, read_pos + batch_len) stays ours
+         * until buffer_read moves past it below. */
         size_t batch_max = __atomic_load_n(&config.write_batch_size, __ATOMIC_RELAXED);
-        batch_len = config.buffer_used < batch_max ? config.buffer_used : batch_max;
-        iovcnt = circularBufferSegments(batch_len, iov);
+        size_t batch_len = used < batch_max ? used : batch_max;
+        iovcnt = circularBufferSegments(read_pos, batch_len, iov);
         batch_len = wholeEntriesSegments(iov, &iovcnt);
-        pthread_mutex_unlock(&config.buffer_mutex);
 
         writeBatch(iov, iovcnt, batch_len);
         audit_metrics_inc_writer_batch();
 
-        pthread_mutex_lock(&config.buffer_mutex);
-        circularBufferConsume(batch_len);
-        pthread_mutex_unlock(&config.buffer_mutex);
+        /* Hand the space back only after the bytes have been written. */
+        __atomic_store_n(&config.buffer_read, read_pos + batch_len, __ATOMIC_RELEASE);
     }
 
     return NULL;
@@ -868,62 +874,69 @@ static void closeTcp(void) {
     config.tcp_connected = 0;
 }
 
-// Should the writer thread be signalled after the ring grew from
-// used_before to used_after bytes? Call with buffer_mutex held.
-static inline int writerNeedsWakeup(size_t used_before, size_t used_after) {
-    if (used_before == 0) {
-        return 1;                                    /* empty -> non-empty */
-    }
-    size_t threshold = config.buffer_size / AUDIT_WAKE_FILL_DIVISOR;
-    return used_before < threshold && used_after >= threshold;
+// Bytes queued and not yet written. Read buffer_read first: buffer_written
+// only grows, so the difference can never be negative.
+static inline size_t ringUsed(void) {
+    uint64_t r = __atomic_load_n(&config.buffer_read, __ATOMIC_ACQUIRE);
+    uint64_t w = __atomic_load_n(&config.buffer_written, __ATOMIC_ACQUIRE);
+    return (size_t)(w - r);
 }
 
-// Write data to circular buffer
+// Copy one entry into the ring and publish it. Main thread only: it is the
+// single producer, so no lock is needed. Returns len, or 0 if it does not fit.
 static size_t circularBufferWrite(const char *data, size_t len) {
     if (!config.buffer || len == 0) {
         return 0;
     }
-    
+
+    uint64_t w = __atomic_load_n(&config.buffer_written, __ATOMIC_RELAXED);
+    uint64_t r = __atomic_load_n(&config.buffer_read, __ATOMIC_ACQUIRE);
+    size_t used = (size_t)(w - r);
+
     /* Whole entries only: an entry that does not fit is dropped by the
      * caller rather than queued in part, which would leave a broken line. */
-    size_t available = config.buffer_size - config.buffer_used;
-    if (len > available) {
+    if (len > config.buffer_size - used) {
         return 0;
     }
-    size_t to_write = len;
-    
-    /* Handle wrap-around if needed */
-    if (config.buffer_head + to_write <= config.buffer_size) {
-        /* Simple case: no wrap-around */
-        memcpy(config.buffer + config.buffer_head, data, to_write);
-        config.buffer_head = (config.buffer_head + to_write) % config.buffer_size;
+
+    size_t head = (size_t)(w % config.buffer_size);
+    size_t first = config.buffer_size - head;
+    if (len <= first) {
+        memcpy(config.buffer + head, data, len);
     } else {
-        /* Wrap-around case */
-        size_t first_chunk = config.buffer_size - config.buffer_head;
-        size_t second_chunk = to_write - first_chunk;
-        
-        /* Write first chunk to end of buffer */
-        memcpy(config.buffer + config.buffer_head, data, first_chunk);
-        
-        /* Write second chunk to beginning of buffer */
-        memcpy(config.buffer, data + first_chunk, second_chunk);
-        
-        config.buffer_head = second_chunk;
+        memcpy(config.buffer + head, data, first);
+        memcpy(config.buffer, data + first, len - first);
     }
-    
-    config.buffer_used += to_write;
-    audit_metrics_update_buffer_peak(config.buffer_used);
-    return to_write;
+
+    /* SEQ_CST, not just RELEASE: it pairs with the writer's store to
+     * writer_sleeping (see wakeWriterIfSleeping and auditLogWorker). */
+    __atomic_store_n(&config.buffer_written, w + len, __ATOMIC_SEQ_CST);
+    audit_metrics_update_buffer_peak(used + len);
+    return len;
 }
 
-// Describe the first len bytes of the ring (len <= buffer_used) as one or
-// two segments, without copying. Call with buffer_mutex held.
-static int circularBufferSegments(size_t len, struct iovec iov[2]) {
+// Signal the writer only if it has said it is going to sleep. While it is
+// busy it picks new bytes up by itself, so a busy server signals rarely.
+// Main thread only, after circularBufferWrite published the entry.
+static inline void wakeWriterIfSleeping(void) {
+    if (__atomic_load_n(&config.writer_sleeping, __ATOMIC_SEQ_CST) &&
+        __atomic_exchange_n(&config.writer_sleeping, 0, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_lock(&config.buffer_mutex);
+        pthread_cond_signal(&config.buffer_cond);
+        pthread_mutex_unlock(&config.buffer_mutex);
+        audit_metrics_inc_writer_wakeup();
+    }
+}
+
+// Describe len bytes of the ring starting at counter pos as one or two
+// segments, without copying. Writer thread only.
+static int circularBufferSegments(uint64_t pos, size_t len, struct iovec iov[2]) {
     if (!config.buffer || len == 0) {
         return 0;
     }
-    size_t first = config.buffer_size - config.buffer_tail;
-    iov[0].iov_base = config.buffer + config.buffer_tail;
+    size_t tail = (size_t)(pos % config.buffer_size);
+    size_t first = config.buffer_size - tail;
+    iov[0].iov_base = config.buffer + tail;
     if (len <= first) {
         iov[0].iov_len = len;
         return 1;
@@ -932,15 +945,6 @@ static int circularBufferSegments(size_t len, struct iovec iov[2]) {
     iov[1].iov_base = config.buffer;
     iov[1].iov_len = len - first;
     return 2;
-}
-
-// Drop len bytes from the front of the ring. Call with buffer_mutex held.
-static void circularBufferConsume(size_t len) {
-    if (len > config.buffer_used) {
-        len = config.buffer_used;
-    }
-    config.buffer_tail = (config.buffer_tail + len) % config.buffer_size;
-    config.buffer_used -= len;
 }
 
 // Trim the segments to the leading whole entries (up to and including the
@@ -1011,30 +1015,14 @@ static void writeAuditEntry(char *message, size_t len) {
     }
     
     /* Only the main thread queues entries (all callers are server event and
-     * auth callbacks), so buffer_mutex, shared with the writer thread, is the
-     * only lock needed here. All output goes through the ring buffer: the
-     * main thread never writes to the destination itself. */
-    {
-        pthread_mutex_lock(&config.buffer_mutex);
-        size_t used_before = config.buffer_used;
-        size_t written = circularBufferWrite(message, len);
-
-        /* The writer only sleeps while the ring is empty, so it only needs a
-         * wake-up when the ring goes from empty to non-empty. Also wake it
-         * when the ring crosses the fill threshold, in case it is sleeping
-         * on its timed backstop. Signalling on every entry costs a futex
-         * call per entry for nothing. */
-        if (written > 0 && writerNeedsWakeup(used_before, config.buffer_used)) {
-            pthread_cond_signal(&config.buffer_cond);
-            audit_metrics_inc_writer_wakeup();
-        }
-
-        pthread_mutex_unlock(&config.buffer_mutex);
-        
-        if (written == 0) {
-            noteBufferDrop(len);
-        }
+     * auth callbacks), so the ring needs no lock here: see
+     * circularBufferWrite. All output goes through the ring buffer: the main
+     * thread never writes to the destination itself. */
+    if (circularBufferWrite(message, len) == 0) {
+        noteBufferDrop(len);
+        return;
     }
+    wakeWriterIfSleeping();
     
 }
 
@@ -1204,12 +1192,8 @@ AuditBufferStats getAuditBufferStats(void) {
 
     stats.size = config.buffer_size;
 
-    // buffer_mutex is initialized together with the buffer in initAuditLog(),
-    // so only lock it once the buffer exists.
     if (config.buffer != NULL) {
-        pthread_mutex_lock(&config.buffer_mutex);
-        stats.used = config.buffer_used;
-        pthread_mutex_unlock(&config.buffer_mutex);
+        stats.used = ringUsed();
     }
     return stats;
 }

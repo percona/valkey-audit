@@ -317,7 +317,7 @@ class WriterSignallingTests(WritePathTestBase):
 
 
 class SingleLockTests(WritePathTestBase):
-    """Item 3: one lock (buffer_mutex) between the main thread and the writer."""
+    """Many clients, one producer: the main thread queues every entry exactly once."""
 
     def _parallel_clients(self, io_threads):
         client = self._start(self._config(extra=[f"io-threads {io_threads}"]))
@@ -473,6 +473,63 @@ class BatchedWriteTests(WritePathTestBase):
     def test_small_batch_needs_many_writes(self):
         _, batches = self._drain_backlog("8kb")
         self.assertGreaterEqual(batches, 100, f"{batches} batches for ~2 MB with 8 KB batches")
+
+
+class LockFreeRingTests(WritePathTestBase):
+    """Single-producer ring: the main thread publishes without a lock and only
+    signals a writer that said it is going to sleep."""
+
+    def test_small_ring_under_pressure_is_exact(self):
+        """A 64 KB ring wrapped many times while the main thread outruns the
+        writer: every entry is written whole, once and in order, or counted
+        as dropped. Never torn, duplicated or reordered."""
+        client = self._start(self._config(extra=["audit.buffer_size 64kb",
+                                                 "audit.write_batch_size 8kb"]))
+        self._commands_audited()
+        drops0 = client.info("audit")["audit_buffer_dropped_events"]
+        n = 30000
+        for start in range(0, n, 5000):
+            pipe = client.pipeline(transaction=False)
+            for i in range(start, start + 5000):
+                pipe.set(f"spsc{i:06d}", "x" * (i * 131 % 1500))
+            pipe.execute()
+        dropped = client.info("audit")["audit_buffer_dropped_events"] - drops0
+        self._stop()
+
+        keys = []
+        for line in self._lines():
+            self.assertRegex(line, r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] \[\w+\] .*\n$")
+            if " set result=" in line and " key=spsc" in line:
+                keys.append(int(line.split(" key=spsc")[1].split()[0]))
+        self.assertEqual(keys, sorted(set(keys)), "entries duplicated or out of order")
+        self.assertEqual(len(keys) + dropped, n, f"{len(keys)} written, {dropped} dropped")
+
+    def test_queued_entries_are_written_at_shutdown(self):
+        """Shutdown right after a burst: the writer drains the ring before exiting."""
+        client = self._start(self._config())
+        self._commands_audited()
+        n = 20000
+        pipe = client.pipeline(transaction=False)
+        for i in range(n):
+            pipe.set(f"drain{i}", "v" * 200)
+        pipe.execute()
+        self._stop()                               # no pause before shutdown
+        written = sum(1 for l in self._lines() if " set result=" in l and " key=drain" in l)
+        self.assertEqual(written, n)
+
+    def test_buffer_used_returns_to_zero(self):
+        """buffer_used_bytes is derived from the two counters and drains to 0."""
+        client = self._start(self._config())
+        self._commands_audited()
+        pipe = client.pipeline(transaction=False)
+        for i in range(5000):
+            pipe.set(f"used{i}", "v" * 100)
+        pipe.execute()
+        # INFO's own entry is queued after its fields are read, so poll.
+        self.assertTrue(self._wait_for(
+            lambda: client.info("audit")["audit_buffer_used_bytes"] < 1024, timeout=5))
+        info = client.info("audit")
+        self.assertGreater(info["audit_buffer_peak_used_bytes"], 0)
 
 
 if __name__ == "__main__":

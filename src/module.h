@@ -40,7 +40,6 @@
 
 #define AUDIT_LOG_BUFFER_SIZE (1*1024*1024)   // 1MB buffer
 #define AUDIT_ENTRY_MAX 4096                  // max formatted entry, incl. newline + NUL
-#define AUDIT_WAKE_FILL_DIVISOR 4             // also wake the writer at 25% fill
 #define AUDIT_DROP_WARN_INTERVAL 10           // seconds between "buffer full" warnings
 
 // audit.write_batch_size: most bytes the writer takes from the ring per write
@@ -94,9 +93,11 @@ typedef struct AuditConfig {
      /* Circular buffer */
      char *buffer;                  /* Circular buffer for logs */
      size_t buffer_size;            /* Size of the buffer */
-     size_t buffer_head;            /* Write position */
-     size_t buffer_tail;            /* Read position */
-     size_t buffer_used;            /* Number of bytes in buffer */
+     /* Single producer (main thread), single consumer (writer thread):
+      * monotonic byte counters, position = counter % buffer_size. */
+     uint64_t buffer_written;       /* Bytes ever queued; main thread stores */
+     uint64_t buffer_read;          /* Bytes ever consumed; writer stores */
+     int writer_sleeping;           /* Writer is waiting on buffer_cond */
      pthread_t worker_thread;       /* Background worker thread */
      pthread_mutex_t buffer_mutex;  /* Buffer mutex */
      pthread_cond_t buffer_cond;    /* Buffer condition variable */
