@@ -28,6 +28,12 @@ def _free_port():
     return port
 
 
+def _has_line(data, marker):
+    """True once `marker` and the end of its line have been received."""
+    i = data.find(marker)
+    return i >= 0 and data.find(b"\n", i) >= 0
+
+
 def _read(path):
     try:
         with open(path) as f:
@@ -512,7 +518,7 @@ class BatchedWriteTests(WritePathTestBase):
         batches0 = client.info("audit")["audit_buffer_writer_batches"]
 
         last = f"key=bk{n - 1:05d} "
-        text = self._recv_until(conn, lambda d: last.encode() in d)
+        text = self._recv_until(conn, lambda d: _has_line(d, last.encode()))
         self.assertIn(last, text, "not all entries arrived")
         time.sleep(0.2)
         batches = client.info("audit")["audit_buffer_writer_batches"] - batches0
@@ -532,6 +538,71 @@ class BatchedWriteTests(WritePathTestBase):
         _, batches = self._drain_backlog("8kb")
         self.assertGreaterEqual(batches, 100, f"{batches} batches for ~2 MB with 8 KB batches")
 
+
+    def test_batch_size_larger_than_buffer(self):
+        """write_batch_size 1mb with a 64kb buffer: the setting is kept as
+        configured, and a batch is limited by what is queued (never more than
+        the buffer). Fill the buffer completely while the receiver is stalled,
+        then let it read: every entry that arrives is whole, once and in
+        order, and arrived + dropped accounts for every command."""
+        lsock, lport = self._tcp_sink()
+        client = self._start(self._tcp_config(lport, ["audit.buffer_size 64kb",
+                                                      "audit.write_batch_size 1mb"]))
+        lsock.settimeout(10)
+        conn, _ = lsock.accept()                         # module connects at startup
+        self.addCleanup(conn.close)
+        cfg = "audit.write_batch_size"
+        self.assertEqual(int(client.config_get(cfg)[cfg]), 1024 * 1024)
+        drops0 = client.info("audit")["audit_buffer_dropped_events"]
+
+        n = 8000
+        pipe = client.pipeline(transaction=False)
+        for i in range(n):
+            pipe.set(f"ob{i:05d}", "q" * (i * 37 % 400))
+        pipe.execute()
+        time.sleep(0.5)                                  # writer is blocked in send
+        info = client.info("audit")
+        dropped = info["audit_buffer_dropped_events"] - drops0
+        self.assertGreater(dropped, 0, "the 64kb buffer never filled up")
+        self.assertLessEqual(info["audit_buffer_peak_used_bytes"], 64 * 1024)
+        self.assertGreater(info["audit_buffer_peak_used_bytes"], 64 * 1024 - 4096)
+        self.assertEqual(int(client.config_get(cfg)[cfg]), 1024 * 1024)
+
+        # Let the receiver read, wait for the backlog to drain, then send an
+        # end marker (sent while the buffer is full, it would be dropped too).
+        received = bytearray()
+        done = threading.Event()
+
+        def reader():
+            conn.settimeout(0.5)
+            while not done.is_set():
+                try:
+                    chunk = conn.recv(1 << 20)
+                except socket.timeout:
+                    continue
+                if not chunk:
+                    break
+                received.extend(chunk)
+                if _has_line(received, b"key=ob-last "):
+                    break
+
+        t = threading.Thread(target=reader)
+        t.start()
+        self.addCleanup(done.set)
+        self.assertTrue(self._wait_for(
+            lambda: client.info("audit")["audit_buffer_used_bytes"] < 4096, timeout=30),
+            "the backlog did not drain")
+        client.set("ob-last", "v")
+        t.join(timeout=30)
+        text = received.decode()
+        self.assertIn("key=ob-last ", text, "the end marker did not arrive")
+        lines = text.splitlines(keepends=True)
+        for line in lines:
+            self.assertRegex(line, r"^\[\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\] \[\w+\] .*\n$")
+        keys = [int(l.split(" key=ob")[1].split()[0]) for l in lines
+                if " set result=" in l and " key=ob" in l and " key=ob-last" not in l]
+        self.assertEqual(keys, sorted(set(keys)), "entries duplicated or out of order")
+        self.assertEqual(len(keys) + dropped, n, f"{len(keys)} arrived, {dropped} dropped")
 
 class LockFreeRingTests(WritePathTestBase):
     """Single-producer ring: the main thread publishes without a lock and only
