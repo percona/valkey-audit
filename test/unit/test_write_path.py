@@ -232,7 +232,9 @@ class TimestampCacheTests(WritePathTestBase):
         while time.time() < end:
             before = time.time()
             self.client.set(f"tsk{i}", "v")
-            bounds[f"tsk{i}"] = (self._local(before), self._local(time.time()))
+            # time(NULL) in the module reads the kernel's coarse clock, which can
+            # trail time.time() by a few ms around a second boundary.
+            bounds[f"tsk{i}"] = (self._local(before - 0.02), self._local(time.time() + 0.02))
             i += 1
             time.sleep(0.05)
         self._stop()
