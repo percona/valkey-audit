@@ -54,6 +54,12 @@
 #define AUDIT_WRITER_ASLEEP 1
 #define AUDIT_WRITER_NAPPING 2
 #define AUDIT_WRITER_BACKOFF 3      /* destination down: waiting to retry */
+/* audit.buffer_full_policy: what to do with an entry when the buffer is full */
+#define AUDIT_BUFFER_FULL_DROP 0     /* drop it (and count it) */
+#define AUDIT_BUFFER_FULL_BLOCK 1    /* main thread waits for space, then drops */
+#define AUDIT_BUFFER_FULL_TIMEOUT_DEFAULT 100
+#define AUDIT_BUFFER_FULL_TIMEOUT_MIN 1
+#define AUDIT_BUFFER_FULL_TIMEOUT_MAX 60000
 #define AUDIT_DROP_WARN_INTERVAL 10           // seconds between "buffer full" warnings
 
 // audit.write_batch_size: most bytes the writer takes from the ring per write
@@ -89,6 +95,8 @@ typedef struct AuditConfig {
     int command_result_mode;        // RESULT_MODE_ALL or RESULT_MODE_FAILURES
     size_t write_batch_size;        // max bytes per writer batch (atomic access)
     int writer_linger_ms;           // audit.writer_linger_ms (atomic access)
+    int buffer_full_policy;         // audit.buffer_full_policy (main thread)
+    int buffer_full_timeout_ms;     // audit.buffer_full_timeout_ms (main thread)
 
     /* TCP-specific settings */
     char *tcp_host;
@@ -114,9 +122,11 @@ typedef struct AuditConfig {
       * by one thread does not evict the fields above, which the main
       * thread reads for every entry. */
      _Alignas(64) uint64_t buffer_written; /* Bytes ever queued; main thread stores */
+     int producer_waiting;          /* Main thread waits for space (block policy) */
      _Alignas(64) uint64_t buffer_read;    /* Bytes ever consumed; writer stores */
-     int writer_sleeping;           /* AUDIT_WRITER_AWAKE/ASLEEP/NAPPING; writer stores */
+     int writer_sleeping;           /* AUDIT_WRITER_AWAKE/ASLEEP/NAPPING/BACKOFF; writer stores */
      _Alignas(64) pthread_t worker_thread; /* Background worker thread */
+     pthread_cond_t space_cond;     /* Writer -> main thread: space was freed */
      pthread_mutex_t buffer_mutex;  /* Buffer mutex */
      pthread_cond_t buffer_cond;    /* Buffer condition variable */
      int worker_started;            /* Worker thread created by initAuditLog */

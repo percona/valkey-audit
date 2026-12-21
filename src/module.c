@@ -57,7 +57,9 @@ static AuditConfig config = {
     .ignore_internal_clients = 1,
     .command_result_mode = RESULT_MODE_FAILURES,
     .write_batch_size = AUDIT_WRITE_BATCH_DEFAULT,
-    .writer_linger_ms = AUDIT_WRITER_LINGER_DEFAULT
+    .writer_linger_ms = AUDIT_WRITER_LINGER_DEFAULT,
+    .buffer_full_policy = AUDIT_BUFFER_FULL_DROP,
+    .buffer_full_timeout_ms = AUDIT_BUFFER_FULL_TIMEOUT_DEFAULT
 };
 
 // Forward declarations
@@ -561,6 +563,7 @@ int initAuditLog(AuditConfig *config) {
     /* Initialize mutexes and condition variables */
     pthread_mutex_init(&config->buffer_mutex, NULL);
     auditCondInit(&config->buffer_cond);
+    auditCondInit(&config->space_cond);
     
     /* Allocate buffer (ValkeyModule_Alloc does not return NULL: it stops the
      * server when out of memory) */
@@ -572,6 +575,7 @@ int initAuditLog(AuditConfig *config) {
         ValkeyModule_Free(config->buffer);
         config->buffer = NULL;
         pthread_cond_destroy(&config->buffer_cond);
+        pthread_cond_destroy(&config->space_cond);
         pthread_mutex_destroy(&config->buffer_mutex);
         return -1;
     }
@@ -593,6 +597,7 @@ void shutdownAuditLog(void) {
 
         pthread_mutex_destroy(&config.buffer_mutex);
         pthread_cond_destroy(&config.buffer_cond);
+        pthread_cond_destroy(&config.space_cond);
     }
     
     /* Clean up resources */
@@ -723,7 +728,15 @@ static void *auditLogWorker(void *arg) {
 
         /* Hand the space back only after the bytes have been written. */
         if (consume > 0) {
-            __atomic_store_n(&config.buffer_read, read_pos + consume, __ATOMIC_RELEASE);
+            /* SEQ_CST pairs with the main thread's store to producer_waiting
+             * (see waitForBufferSpace): either it sees the space, or we see
+             * it waiting and signal. */
+            __atomic_store_n(&config.buffer_read, read_pos + consume, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&config.producer_waiting, __ATOMIC_SEQ_CST)) {
+                pthread_mutex_lock(&config.buffer_mutex);
+                pthread_cond_signal(&config.space_cond);
+                pthread_mutex_unlock(&config.buffer_mutex);
+            }
         }
         if (consume < batch_len) {
             writerBackoff();        /* destination down: wait for the next retry */
@@ -1103,6 +1116,13 @@ static void closeTcp(void) {
     config.tcp_connected = 0;
 }
 
+// Monotonic clock in microseconds
+static long long ustime_monotonic(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
 // Bytes queued and not yet written. Read buffer_read first: buffer_written
 // only grows, so the difference can never be negative.
 static inline size_t ringUsed(void) {
@@ -1245,6 +1265,49 @@ static uint64_t countEntries(uint64_t pos, size_t len) {
     return n;
 }
 
+// audit.buffer_full_policy block: wait up to audit.buffer_full_timeout_ms
+// for room for len bytes. Main thread only. Returns 1 if there is room.
+// The writer never waits for the main thread, so this cannot deadlock; it
+// only delays the command being audited.
+static int waitForBufferSpace(size_t len) {
+    long long t0 = ustime_monotonic();
+    long long deadline = t0 + (long long)config.buffer_full_timeout_ms * 1000;
+    int ok = 0;
+
+    pthread_mutex_lock(&config.buffer_mutex);
+    __atomic_store_n(&config.producer_waiting, 1, __ATOMIC_SEQ_CST);
+    while (1) {
+        uint64_t r = __atomic_load_n(&config.buffer_read, __ATOMIC_SEQ_CST);
+        uint64_t w = __atomic_load_n(&config.buffer_written, __ATOMIC_RELAXED);
+        if (config.buffer_size - (size_t)(w - r) >= len) {
+            ok = 1;
+            break;
+        }
+        /* Make sure the writer is draining: wake it if it is asleep or
+         * napping. In backoff it is waiting for the destination; waking it
+         * would not help. We hold buffer_mutex, so it wakes once we wait. */
+        int state = __atomic_load_n(&config.writer_sleeping, __ATOMIC_SEQ_CST);
+        if ((state == AUDIT_WRITER_ASLEEP || state == AUDIT_WRITER_NAPPING) &&
+            __atomic_compare_exchange_n(&config.writer_sleeping, &state, AUDIT_WRITER_AWAKE,
+                                        0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            pthread_cond_signal(&config.buffer_cond);
+            audit_metrics_inc_writer_wakeup();
+        }
+        long long now = ustime_monotonic();
+        if (now >= deadline) {
+            break;
+        }
+        /* Wait in slices of at most 10 ms, so a missed wake-up costs little. */
+        long long slice = deadline - now < 10000 ? deadline - now : 10000;
+        auditCondWaitUs(&config.space_cond, &config.buffer_mutex, (long)slice);
+    }
+    __atomic_store_n(&config.producer_waiting, 0, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&config.buffer_mutex);
+
+    audit_metrics_buffer_full_wait((uint64_t)(ustime_monotonic() - t0));
+    return ok;
+}
+
 // Count an entry dropped because the ring was full, and warn in the server
 // log: on the first drop, then at most once per AUDIT_DROP_WARN_INTERVAL
 // seconds with the drops since the last warning. Main thread only.
@@ -1291,8 +1354,13 @@ static void writeAuditEntry(char *message, size_t len) {
      * circularBufferWrite. All output goes through the ring buffer: the main
      * thread never writes to the destination itself. */
     if (circularBufferWrite(message, len) == 0) {
-        noteBufferDrop(len);
-        return;
+        /* Buffer full. With the block policy, wait (bounded) for the writer
+         * to make room; otherwise, or if that times out, drop the entry. */
+        if (config.buffer_full_policy != AUDIT_BUFFER_FULL_BLOCK || !config.buffer ||
+            !waitForBufferSpace(len) || circularBufferWrite(message, len) == 0) {
+            noteBufferDrop(len);
+            return;
+        }
     }
     wakeWriterIfSleeping();
     
@@ -2958,6 +3026,34 @@ int setAuditWriterLingerMs(const char *name, long long new_val, void *privdata, 
     VALKEYMODULE_NOT_USED(err);
     /* Read by the writer thread each time the ring is empty */
     __atomic_store_n(&config.writer_linger_ms, (int)new_val, __ATOMIC_RELAXED);
+    return VALKEYMODULE_OK;
+}
+
+int getAuditBufferFullPolicy(const char *name, void *privdata) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    return config.buffer_full_policy;
+}
+
+int setAuditBufferFullPolicy(const char *name, int val, void *privdata, ValkeyModuleString **err) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    VALKEYMODULE_NOT_USED(err);
+    config.buffer_full_policy = val;
+    return VALKEYMODULE_OK;
+}
+
+long long getAuditBufferFullTimeoutMs(const char *name, void *privdata) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    return config.buffer_full_timeout_ms;
+}
+
+int setAuditBufferFullTimeoutMs(const char *name, long long new_val, void *privdata, ValkeyModuleString **err) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    VALKEYMODULE_NOT_USED(err);
+    config.buffer_full_timeout_ms = (int)new_val;
     return VALKEYMODULE_OK;
 }
 
@@ -4713,6 +4809,24 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
            VALKEYMODULE_CONFIG_DEFAULT | VALKEYMODULE_CONFIG_MEMORY,
            AUDIT_WRITE_BATCH_MIN, AUDIT_WRITE_BATCH_MAX,
            getAuditWriteBatchSize, setAuditWriteBatchSize,
+           NULL, NULL) == VALKEYMODULE_ERR) {
+        return VALKEYMODULE_ERR;
+    }
+
+    static const char *buffer_full_names[] = {"drop", "block"};
+    static const int buffer_full_values[] = {AUDIT_BUFFER_FULL_DROP, AUDIT_BUFFER_FULL_BLOCK};
+    if (ValkeyModule_RegisterEnumConfig(ctx, "buffer_full_policy", AUDIT_BUFFER_FULL_DROP,
+           VALKEYMODULE_CONFIG_DEFAULT,
+           buffer_full_names, buffer_full_values, 2,
+           getAuditBufferFullPolicy, setAuditBufferFullPolicy,
+           NULL, NULL) == VALKEYMODULE_ERR) {
+        return VALKEYMODULE_ERR;
+    }
+
+    if (ValkeyModule_RegisterNumericConfig(ctx, "buffer_full_timeout_ms", AUDIT_BUFFER_FULL_TIMEOUT_DEFAULT,
+           VALKEYMODULE_CONFIG_DEFAULT,
+           AUDIT_BUFFER_FULL_TIMEOUT_MIN, AUDIT_BUFFER_FULL_TIMEOUT_MAX,
+           getAuditBufferFullTimeoutMs, setAuditBufferFullTimeoutMs,
            NULL, NULL) == VALKEYMODULE_ERR) {
         return VALKEYMODULE_ERR;
     }

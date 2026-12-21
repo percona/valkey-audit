@@ -69,6 +69,8 @@ Available parameters:
 | `audit.buffer_size` | memory | 64kb - 1gb | 16mb | Size of the buffer between the main thread and the audit log writer thread. Startup only: set it in the config file or with `MODULE LOADEX`; `CONFIG SET` is rejected. |
 | `audit.write_batch_size` | memory | 8kb - 64mb | 256kb | Most bytes the writer thread takes from the audit buffer per write. The writer drains the whole backlog up to this size in one `writev` (file, TCP) or one pass of syslog calls. |
 | `audit.writer_linger_ms` | integer | 0 - 1000 | 10 | How long the writer thread keeps checking for new entries (in 1 ms naps) after the audit buffer empties, before it goes to sleep. While it lingers, the main thread does not have to wake it, which keeps the cost of auditing low on a busy server. An entry may wait up to 1 ms longer to be written. 0 = sleep as soon as the buffer is empty: lowest latency, highest main-thread cost. On a server with a steady low rate of audited commands (say one every few ms), the writer keeps lingering and wakes about 1,000 times a second on its timer; set 0 if that idle CPU use matters more than the main-thread cost. |
+| `audit.buffer_full_policy` | enum | drop \| block | drop | What happens to an audit entry when the audit buffer is full. `drop`: the entry is dropped and counted; commands are never slowed down. `block`: the command waits up to `audit.buffer_full_timeout_ms` for the writer to make room, and the entry is dropped only if that runs out. See [Monitoring the audit buffer](#monitoring-the-audit-buffer). |
+| `audit.buffer_full_timeout_ms` | integer | 1 - 60000 | 100 | With `audit.buffer_full_policy block`: how long one command waits for room in the audit buffer before its entry is dropped. |
 | `audit.exclude_commands` | string | | | [Exclude specific commands from audit log](#exclude-specific-commands-from-audit-log) |
 | `audit.prefix_filter` | string | | | [Exclude commands by prefix](#exclude-commands-by-prefix) |
 
@@ -277,12 +279,16 @@ Audit entries are queued in a buffer of `audit.buffer_size` bytes and written by
 | `audit_buffer_writer_wakeups` | Times the writer thread was woken |
 | `audit_buffer_writer_batches` | Batches the writer thread wrote |
 | `audit_file_write_errors` | Batches that could not be written to the audit file (for example, disk full); their entries are lost |
+| `audit_buffer_full_waits` | Audit entries that waited for room (`audit.buffer_full_policy block`) |
+| `audit_buffer_full_wait_us` | Total time commands spent waiting for room, in microseconds |
 | `audit_tcp_discarded_events` | Audit entries discarded because the TCP destination was down (see [TCP destination](#tcp-destination)) |
 | `audit_tcp_discarded_bytes` | Bytes of those entries |
 
 An entry that does not fit is dropped whole, never written in part. Drops also count in `audit_total_errors`, and the server log gets a warning on the first drop and then at most every 10 seconds. If `audit_buffer_peak_used_bytes` approaches `audit_buffer_size`, or entries are dropped, the destination is not keeping up: raise `audit.buffer_size` or check the destination.
 
 A failed write to the audit file also counts in `audit_total_errors`, sets `audit_file_status` to `error` until a write succeeds again, and logs a warning in the server log on the first failure and then at most every 10 seconds.
+
+By default (`audit.buffer_full_policy drop`) the server never waits for the audit log: when the buffer is full, entries are lost, not commands slowed. If every command must be audited, use `audit.buffer_full_policy block`. A command whose entry does not fit then waits for the writer to make room, for up to `audit.buffer_full_timeout_ms`. Waiting happens on the main thread, so all clients wait with it. If the destination is down for longer than the buffer can absorb (for example a TCP outage with `audit.tcp_buffer_on_disconnect yes`), each audited command waits the full timeout before its entry is dropped, which makes the server very slow until the destination is back. Choose the timeout with that in mind, and watch `audit_buffer_full_waits` and `audit_buffer_full_wait_us`.
 
 ## Manual Module Testing
 

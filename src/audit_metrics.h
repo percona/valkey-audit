@@ -54,6 +54,11 @@ typedef struct {
     // tcp_buffer_on_disconnect no, after giving up, or at shutdown)
     uint64_t tcp_discarded_events;
     uint64_t tcp_discarded_bytes;
+
+    // audit.buffer_full_policy block: entries that had to wait for space,
+    // and the total time the main thread spent waiting
+    uint64_t buffer_full_waits;
+    uint64_t buffer_full_wait_us;
     
     // Protocol status array (indexed by protocol type)
     // Index 0 = FILE, Index 1 = SYSLOG, Index 2 = TCP
@@ -145,6 +150,14 @@ static inline void audit_metrics_buffer_drop(uint64_t bytes) {
 static inline void audit_metrics_tcp_discard(uint64_t events, uint64_t bytes) {
     __atomic_fetch_add(&g_metrics.tcp_discarded_events, events, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_metrics.tcp_discarded_bytes, bytes, __ATOMIC_RELAXED);
+}
+
+/**
+ * @brief Record one wait for buffer space (block policy).
+ */
+static inline void audit_metrics_buffer_full_wait(uint64_t us) {
+    __atomic_fetch_add(&g_metrics.buffer_full_waits, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_metrics.buffer_full_wait_us, us, __ATOMIC_RELAXED);
 }
 
 /**

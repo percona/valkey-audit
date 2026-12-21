@@ -702,10 +702,8 @@ class FileWriteErrorTests(WritePathTestBase):
         self.assertEqual(info["audit_file_status"], "connected")
 
 
-class TcpOutageTests(WritePathTestBase):
-    """While the TCP receiver is down, entries stay in the buffer (with
-    tcp_buffer_on_disconnect yes) and are delivered after reconnecting.
-    Entries that are discarded are counted in INFO."""
+class TcpOutageBase(WritePathTestBase):
+    """Helpers to take a TCP receiver down and bring it back."""
 
     def _listen(self, port=0):
         s = socket.socket()
@@ -733,6 +731,12 @@ class TcpOutageTests(WritePathTestBase):
 
     def _info(self, field):
         return self.client.info("audit")[field]
+
+
+class TcpOutageTests(TcpOutageBase):
+    """While the TCP receiver is down, entries stay in the buffer (with
+    tcp_buffer_on_disconnect yes) and are delivered after reconnecting.
+    Entries that are discarded are counted in INFO."""
 
     def test_entries_during_outage_are_delivered_after_reconnect(self):
         client, lsock, conn, port = self._start_tcp()
@@ -811,6 +815,86 @@ class TcpOutageTests(WritePathTestBase):
             s.sendall(b"*2\r\n$8\r\nSHUTDOWN\r\n$6\r\nNOSAVE\r\n")
             self.proc.wait(timeout=10)
         self.assertLess(time.time() - t0, 2)
+
+
+class BufferFullPolicyTests(TcpOutageBase):
+    """audit.buffer_full_policy: drop (default) or block for up to
+    audit.buffer_full_timeout_ms when the buffer is full."""
+
+    SMALL = ["audit.buffer_size 64kb"]
+
+    def test_policy_configs(self):
+        client = self._start(self._config())
+        p, t = "audit.buffer_full_policy", "audit.buffer_full_timeout_ms"
+        self.assertEqual(client.config_get(p)[p], "drop")
+        self.assertEqual(client.config_get(t)[t], "100")
+        client.config_set(p, "block")
+        self.assertEqual(client.config_get(p)[p], "block")
+        client.config_set(t, "60000")
+        self.assertEqual(client.config_get(t)[t], "60000")
+        for name, bad in ((p, "wait"), (p, ""), (t, "0"), (t, "60001"), (t, "soon")):
+            with self.subTest(config=name, value=bad), self.assertRaises(redis.exceptions.ResponseError):
+                client.config_set(name, bad)
+        self.assertEqual(client.config_get(p)[p], "block")
+
+    def test_block_keeps_every_entry_through_an_outage(self):
+        """64 KB buffer, receiver down: commands wait instead of their
+        entries being dropped, and everything arrives once it is back."""
+        client, lsock, conn, port = self._start_tcp(
+            self.SMALL + ["audit.buffer_full_policy block", "audit.buffer_full_timeout_ms 10000"])
+        self._go_down(lsock, conn)
+        n, errors = 1500, []
+
+        def work():
+            try:
+                c = redis.Redis(host="127.0.0.1", port=self.port)
+                for i in range(n):
+                    c.set(f"blk{i:05d}", "x" * 300)
+                c.close()
+            except Exception as e:  # pragma: no cover - reported below
+                errors.append(e)
+
+        t = threading.Thread(target=work)
+        t.start()
+        time.sleep(1.0)
+        self.assertTrue(t.is_alive(), "commands were not held back by a full buffer")
+
+        lsock2, _ = self._listen(port)
+        conn2, _ = lsock2.accept()
+        self.addCleanup(conn2.close)
+        got = self._recv_until(conn2, lambda d: f"key=blk{n - 1:05d} ".encode() in d, timeout=30)
+        t.join(timeout=30)
+        self.assertEqual(errors, [])
+        keys = [l.split(" key=")[1].split()[0] for l in got.splitlines()
+                if " set result=" in l and " key=blk" in l]
+        self.assertEqual(keys, [f"blk{i:05d}" for i in range(n)])
+        info = client.info("audit")
+        self.assertEqual(info["audit_buffer_dropped_events"], 0)
+        self.assertGreater(info["audit_buffer_full_waits"], 0)
+        self.assertGreater(info["audit_buffer_full_wait_us"], 500000)
+
+    def _fill_while_down(self, policy):
+        client, lsock, conn, port = self._start_tcp(
+            self.SMALL + [f"audit.buffer_full_policy {policy}", "audit.buffer_full_timeout_ms 20"])
+        self._go_down(lsock, conn)
+        t0 = time.time()
+        for i in range(150):
+            client.set(f"full{i}", "x" * 1000)
+        return client.info("audit"), time.time() - t0
+
+    def test_block_times_out_then_drops(self):
+        info, elapsed = self._fill_while_down("block")
+        dropped = info["audit_buffer_dropped_events"]
+        self.assertGreater(dropped, 0)
+        self.assertGreaterEqual(info["audit_buffer_full_waits"], dropped)
+        self.assertGreaterEqual(info["audit_buffer_full_wait_us"], dropped * 20000 * 0.9)
+        self.assertGreaterEqual(elapsed, dropped * 0.020 * 0.9)
+
+    def test_drop_policy_never_waits(self):
+        info, elapsed = self._fill_while_down("drop")
+        self.assertGreater(info["audit_buffer_dropped_events"], 0)
+        self.assertEqual(info["audit_buffer_full_waits"], 0)
+        self.assertLess(elapsed, 1.0)
 
 
 if __name__ == "__main__":
