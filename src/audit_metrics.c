@@ -74,6 +74,8 @@ void audit_metrics_reset(void) {
     __atomic_store_n(&g_metrics.buffer_peak_used, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_metrics.buffer_dropped_events, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_metrics.buffer_dropped_bytes, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_metrics.tcp_discarded_events, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_metrics.tcp_discarded_bytes, 0, __ATOMIC_RELAXED);
 
     // Reset start time for uptime calculation
     g_metrics.start_time = time(NULL);
@@ -143,6 +145,10 @@ void AuditInfoFunc(ValkeyModuleInfoCtx *ctx, int for_crash_report) {
                                        __atomic_load_n(&g_metrics.buffer_dropped_events, __ATOMIC_RELAXED));
     ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_dropped_bytes",
                                        __atomic_load_n(&g_metrics.buffer_dropped_bytes, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "tcp_discarded_events",
+                                       __atomic_load_n(&g_metrics.tcp_discarded_events, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "tcp_discarded_bytes",
+                                       __atomic_load_n(&g_metrics.tcp_discarded_bytes, __ATOMIC_RELAXED));
     ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_writer_wakeups",
                                        __atomic_load_n(&g_metrics.writer_wakeups, __ATOMIC_RELAXED));
     ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_writer_batches",

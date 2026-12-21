@@ -53,6 +53,7 @@
 #define AUDIT_WRITER_AWAKE 0
 #define AUDIT_WRITER_ASLEEP 1
 #define AUDIT_WRITER_NAPPING 2
+#define AUDIT_WRITER_BACKOFF 3      /* destination down: waiting to retry */
 #define AUDIT_DROP_WARN_INTERVAL 10           // seconds between "buffer full" warnings
 
 // audit.write_batch_size: most bytes the writer takes from the ring per write
@@ -101,7 +102,7 @@ typedef struct AuditConfig {
      /* Internal fields */
      int tcp_socket;                /* Current TCP socket, -1 if not connected */
      int tcp_connected;             /* TCP connection state */
-     time_t tcp_last_connect;       /* Last connection attempt time */
+     long long tcp_last_connect_ms; /* Last connection attempt (monotonic ms) */
      int tcp_retry_count;           /* Current retry count */
      
      /* Circular buffer: set before the writer starts, then read-only */

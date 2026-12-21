@@ -62,7 +62,7 @@ Available parameters:
 | `audit.tcp_timeout_ms` | numeric | | 5000 | Timeout in ms for establishing TCP connection. |
 | `audit.tcp_retry_interval_ms` | numeric | | 1000 | Retry interval for establishing TCP connections. |
 | `audit.tcp_max_retries` | numeric | | 3 | maximum number of retries to establish a TCP connection. |
-| `audit.tcp_buffer_on_disconnect` | boolean | yes \| no | yes | Buffer messages during disconnected state from target TCP destination. |
+| `audit.tcp_buffer_on_disconnect` | boolean | yes \| no | yes | Keep audit entries in the buffer while the TCP destination is down, and send them after reconnecting. With `no`, entries are discarded until the connection is back. |
 | `audit.tcp_reconnect_on_failure` | boolean | yes \| no | yes | Automatic reconnect to TCP destination on failure. |
 | `audit.ignore_internal_clients` | boolean | yes \| no | yes | Do not audit internal clients like replication clients. |
 | `audit.custom_category` | string | | | Define custom event category for auditing, see [Excluding commands through a custom category](#excluding-commands-through-a-custom-category). |
@@ -213,6 +213,14 @@ CONFIG SET audit.tcp_buffer_on_disconnect yes
 CONFIG SET audit.tcp_reconnect_on_failure yes
 ```
 
+While the destination is down:
+
+- With `audit.tcp_buffer_on_disconnect yes`, entries stay in the audit buffer, and the module tries to reconnect every `audit.tcp_retry_interval_ms`. After reconnecting it sends them in order. If the outage lasts long enough for the buffer to fill, new entries are dropped and counted in `audit_buffer_dropped_events`.
+- With `audit.tcp_buffer_on_disconnect no`, entries are discarded. Reconnect attempts are made only when there is something to send, so entries also go missing between attempts.
+- With `audit.tcp_reconnect_on_failure no`, the module stops trying after `audit.tcp_max_retries` failed attempts and discards entries from then on.
+
+Discarded entries are counted in `audit_tcp_discarded_events` and `audit_tcp_discarded_bytes` (see `INFO audit`), including any still undelivered when the server shuts down. TCP gives no delivery receipt: entries sent just before the connection drops can be lost, and an entry that was partly sent when the connection failed is sent again in full after reconnecting.
+
 ### Additional exclusion options
 
 Additional options to exclude are available through specific command exclusions, command prefix exclusion (e.g. for modules) and creation of a custom category
@@ -269,6 +277,8 @@ Audit entries are queued in a buffer of `audit.buffer_size` bytes and written by
 | `audit_buffer_writer_wakeups` | Times the writer thread was woken |
 | `audit_buffer_writer_batches` | Batches the writer thread wrote |
 | `audit_file_write_errors` | Batches that could not be written to the audit file (for example, disk full); their entries are lost |
+| `audit_tcp_discarded_events` | Audit entries discarded because the TCP destination was down (see [TCP destination](#tcp-destination)) |
+| `audit_tcp_discarded_bytes` | Bytes of those entries |
 
 An entry that does not fit is dropped whole, never written in part. Drops also count in `audit_total_errors`, and the server log gets a warning on the first drop and then at most every 10 seconds. If `audit_buffer_peak_used_bytes` approaches `audit_buffer_size`, or entries are dropped, the destination is not keeping up: raise `audit.buffer_size` or check the destination.
 

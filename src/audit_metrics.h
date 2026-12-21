@@ -50,6 +50,10 @@ typedef struct {
     // that they do not share one with the main thread's per-entry counters
     _Alignas(64) uint64_t writer_batches; /**< Batches the writer thread wrote out */
     uint64_t file_write_errors; /**< Batches that could not be written to the audit file */
+    // Entries the writer could not deliver and discarded (TCP down with
+    // tcp_buffer_on_disconnect no, after giving up, or at shutdown)
+    uint64_t tcp_discarded_events;
+    uint64_t tcp_discarded_bytes;
     
     // Protocol status array (indexed by protocol type)
     // Index 0 = FILE, Index 1 = SYSLOG, Index 2 = TCP
@@ -133,6 +137,14 @@ static inline void audit_metrics_update_buffer_peak(uint64_t used) {
 static inline void audit_metrics_buffer_drop(uint64_t bytes) {
     __atomic_fetch_add(&g_metrics.buffer_dropped_events, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&g_metrics.buffer_dropped_bytes, bytes, __ATOMIC_RELAXED);
+}
+
+/**
+ * @brief Record audit entries the writer discarded because TCP was down.
+ */
+static inline void audit_metrics_tcp_discard(uint64_t events, uint64_t bytes) {
+    __atomic_fetch_add(&g_metrics.tcp_discarded_events, events, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_metrics.tcp_discarded_bytes, bytes, __ATOMIC_RELAXED);
 }
 
 /**

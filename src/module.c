@@ -67,8 +67,19 @@ static void closeTcp(void);
 static size_t circularBufferWrite(const char *data, size_t len);
 static int circularBufferSegments(uint64_t pos, size_t len, struct iovec iov[2]);
 static size_t wholeEntriesSegments(struct iovec iov[2], int *iovcnt);
-static int writevToTcp(struct iovec *iov, int iovcnt);
-static void writeBatch(struct iovec *iov, int iovcnt, size_t len);
+/* What writeBatch did with a batch: `sent` bytes were handed to the
+ * destination; if fewer than the whole batch, keep_rest says whether the
+ * rest stays in the ring for a retry (1) or is discarded (0). */
+typedef struct {
+    size_t sent;
+    int keep_rest;
+} BatchResult;
+static int writevToTcp(struct iovec *iov, int iovcnt, size_t *sent);
+static BatchResult writeBatch(struct iovec *iov, int iovcnt, size_t len);
+static size_t wholeEntriesPrefix(uint64_t pos, size_t len);
+static uint64_t countEntries(uint64_t pos, size_t len);
+static void writerBackoff(void);
+static inline size_t ringUsed(void);
 
 static ClientUsernameEntry *username_hash[USERNAME_HASH_SIZE] = {0};
 
@@ -684,14 +695,59 @@ static void *auditLogWorker(void *arg) {
         iovcnt = circularBufferSegments(read_pos, batch_len, iov);
         batch_len = wholeEntriesSegments(iov, &iovcnt);
 
-        writeBatch(iov, iovcnt, batch_len);
+        BatchResult res = writeBatch(iov, iovcnt, batch_len);
         audit_metrics_inc_writer_batch();
 
+        size_t consume = batch_len;
+        if (res.sent < batch_len) {
+            /* Only whole entries count as delivered; a partly sent entry is
+             * sent again whole (the receiver may see its first part twice). */
+            size_t delivered = wholeEntriesPrefix(read_pos, res.sent);
+            int shutting_down = __atomic_load_n(&config.shutdown_flag, __ATOMIC_SEQ_CST);
+            if (res.keep_rest && !shutting_down) {
+                consume = delivered;
+            } else {
+                size_t lost = batch_len - delivered;
+                audit_metrics_tcp_discard(countEntries(read_pos + delivered, lost), lost);
+                audit_metrics_inc_error();
+                if (shutting_down && res.keep_rest) {
+                    /* Destination still down at shutdown: give up on the rest. */
+                    size_t rest = ringUsed() - batch_len;
+                    audit_metrics_tcp_discard(countEntries(read_pos + batch_len, rest), rest);
+                    consume = batch_len + rest;
+                    fprintf(stderr, "Audit: TCP destination down at shutdown, "
+                            "discarding %zu undelivered bytes\n", lost + rest);
+                }
+            }
+        }
+
         /* Hand the space back only after the bytes have been written. */
-        __atomic_store_n(&config.buffer_read, read_pos + batch_len, __ATOMIC_RELEASE);
+        if (consume > 0) {
+            __atomic_store_n(&config.buffer_read, read_pos + consume, __ATOMIC_RELEASE);
+        }
+        if (consume < batch_len) {
+            writerBackoff();        /* destination down: wait for the next retry */
+        }
     }
 
     return NULL;
+}
+
+// Wait until the next TCP connect attempt is due, or shutdown. The main
+// thread does not signal the writer in this state: new entries cannot be
+// delivered before then anyway, so an outage costs the main thread nothing.
+static void writerBackoff(void) {
+    long long wait_ms = config.tcp_last_connect_ms + config.tcp_retry_interval_ms - getMonotonicMs();
+    if (wait_ms < 1) {
+        wait_ms = 1;
+    }
+    pthread_mutex_lock(&config.buffer_mutex);
+    __atomic_store_n(&config.writer_sleeping, AUDIT_WRITER_BACKOFF, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&config.shutdown_flag, __ATOMIC_SEQ_CST)) {
+        auditCondWaitUs(&config.buffer_cond, &config.buffer_mutex, (long)wait_ms * 1000L);
+    }
+    __atomic_store_n(&config.writer_sleeping, AUDIT_WRITER_AWAKE, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&config.buffer_mutex);
 }
 
 // Write all of iov to fd, retrying on EINTR and short writes.
@@ -790,10 +846,62 @@ static void noteFileWrite(int ok) {
     }
 }
 
-// Write one batch to the configured destination. Runs on the writer thread.
-static void writeBatch(struct iovec *iov, int iovcnt, size_t len) {
-    if (len == 0) {
+// Has the module stopped trying to reconnect (tcp_reconnect_on_failure no
+// and tcp_max_retries used up)? Mirrors the check in connectTcp().
+static int tcpGaveUp(void) {
+    return !config.tcp_reconnect_on_failure && config.tcp_max_retries > 0 &&
+           config.tcp_retry_count >= config.tcp_max_retries;
+}
+
+// Did the receiver close the connection? Checked before each batch, so a
+// closed connection is noticed before data is written into it and lost.
+static int tcpPeerClosed(void) {
+    struct pollfd pfd;
+    pfd.fd = config.tcp_socket;
+    pfd.events = POLLIN;
+#ifdef POLLRDHUP
+    pfd.events |= POLLRDHUP;
+#endif
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) <= 0) {
+        return 0;
+    }
+    short closed = POLLERR | POLLHUP;
+#ifdef POLLRDHUP
+    closed |= POLLRDHUP;
+#endif
+    if (pfd.revents & closed) {
+        return 1;
+    }
+    if (pfd.revents & POLLIN) {
+        char c;
+        ssize_t n = recv(config.tcp_socket, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+    }
+    return 0;
+}
+
+// Connect if not connected and an attempt is due.
+static void tcpMaybeConnect(void) {
+    long long now = getMonotonicMs();
+    if (config.tcp_last_connect_ms != 0 &&
+        now - config.tcp_last_connect_ms < config.tcp_retry_interval_ms) {
         return;
+    }
+    config.tcp_last_connect_ms = now;
+    if (connectTcp() == 0) {
+        config.tcp_connected = 1;
+        config.tcp_retry_count = 0;
+    } else {
+        config.tcp_retry_count++;
+    }
+}
+
+// Write one batch to the configured destination. Runs on the writer thread.
+static BatchResult writeBatch(struct iovec *iov, int iovcnt, size_t len) {
+    BatchResult res = { len, 0 };
+    if (len == 0) {
+        return res;
     }
     switch (config.protocol) {
         case AUDIT_PROTOCOL_FILE:
@@ -807,32 +915,30 @@ static void writeBatch(struct iovec *iov, int iovcnt, size_t len) {
             break;
 
         case AUDIT_PROTOCOL_TCP:
+            if (config.tcp_connected && tcpPeerClosed()) {
+                fprintf(stderr, "TCP audit server %s:%d closed the connection\n",
+                        config.tcp_host, config.tcp_port);
+                closeTcp();
+            }
             if (!config.tcp_connected) {
-                /* Try to connect if not connected */
-                time_t now = time(NULL);
-                if (config.tcp_last_connect == 0 ||
-                    now - config.tcp_last_connect > config.tcp_retry_interval_ms / 1000) {
-                    if (connectTcp() == 0) {
-                        config.tcp_connected = 1;
-                        config.tcp_retry_count = 0;
-                    } else {
-                        config.tcp_retry_count++;
-                        config.tcp_last_connect = now;
-                    }
-                }
+                tcpMaybeConnect();
             }
-
             if (config.tcp_connected) {
-                if (writevToTcp(iov, iovcnt) < 0) {
-                    config.tcp_connected = 0;
-                    closeTcp();
+                size_t sent = 0;
+                if (writevToTcp(iov, iovcnt, &sent) == 0) {
+                    return res;
                 }
-            } else if (!config.tcp_buffer_on_disconnect) {
-                /* Discard data if not buffering during disconnect */
-                fprintf(stderr, "TCP disconnected and buffering disabled, discarding %zu bytes\n", len);
+                closeTcp();
+                res.sent = sent;
+            } else {
+                res.sent = 0;
             }
+            /* Not (all) delivered: keep the rest for the next connection,
+             * unless buffering is off or the module has given up. */
+            res.keep_rest = config.tcp_buffer_on_disconnect && !tcpGaveUp();
             break;
     }
+    return res;
 }
 
 // Connect to TCP server
@@ -938,8 +1044,14 @@ static int connectTcp(void) {
     return -1;
 }
 
-// Send a batch to the TCP connection with writev.
-static int writevToTcp(struct iovec *iov, int iovcnt) {
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+// Send a batch to the TCP connection. *sent is set to the bytes the kernel
+// accepted, also when the send fails part way.
+static int writevToTcp(struct iovec *iov, int iovcnt, size_t *sent) {
+    *sent = 0;
     if (config.tcp_socket == -1) {
         audit_metrics_set_status(AUDIT_PROTOCOL_TCP, AUDIT_STATUS_DISCONNECTED);
         return -1;
@@ -950,11 +1062,31 @@ static int writevToTcp(struct iovec *iov, int iovcnt) {
     timeout.tv_usec = (config.tcp_timeout_ms % 1000) * 1000;
     setsockopt(config.tcp_socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 
-    if (writevAll(config.tcp_socket, iov, iovcnt) != 0) {
-        fprintf(stderr, "TCP send error: %s\n", strerror(errno));
-        audit_metrics_inc_error();
-        audit_metrics_set_status(AUDIT_PROTOCOL_TCP, AUDIT_STATUS_ERROR);
-        return -1;
+    while (iovcnt > 0) {
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = iov;
+        msg.msg_iovlen = iovcnt;
+        ssize_t n = sendmsg(config.tcp_socket, &msg, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            fprintf(stderr, "TCP send error: %s\n", n < 0 ? strerror(errno) : "no progress");
+            audit_metrics_inc_error();
+            audit_metrics_set_status(AUDIT_PROTOCOL_TCP, AUDIT_STATUS_ERROR);
+            return -1;
+        }
+        *sent += (size_t)n;
+        while (iovcnt > 0 && (size_t)n >= iov[0].iov_len) {
+            n -= (ssize_t)iov[0].iov_len;
+            iov++;
+            iovcnt--;
+        }
+        if (iovcnt > 0) {
+            iov[0].iov_base = (char *)iov[0].iov_base + n;
+            iov[0].iov_len -= (size_t)n;
+        }
     }
 
     audit_metrics_set_status(AUDIT_PROTOCOL_TCP, AUDIT_STATUS_CONNECTED);
@@ -1018,14 +1150,15 @@ static size_t circularBufferWrite(const char *data, size_t len) {
 // circularBufferWrite published the entry.
 static inline void wakeWriterIfSleeping(void) {
     int state = __atomic_load_n(&config.writer_sleeping, __ATOMIC_SEQ_CST);
-    if (state == AUDIT_WRITER_AWAKE) {
-        return;
+    if (state == AUDIT_WRITER_AWAKE || state == AUDIT_WRITER_BACKOFF) {
+        return;                    /* busy, or waiting for the destination */
     }
     if (state == AUDIT_WRITER_NAPPING &&
         ringUsed() < config.buffer_size / AUDIT_WAKE_FILL_DIVISOR) {
         return;                    /* it will be back within one nap */
     }
-    if (__atomic_exchange_n(&config.writer_sleeping, AUDIT_WRITER_AWAKE, __ATOMIC_SEQ_CST)) {
+    if (__atomic_compare_exchange_n(&config.writer_sleeping, &state, AUDIT_WRITER_AWAKE,
+                                    0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
         pthread_mutex_lock(&config.buffer_mutex);
         pthread_cond_signal(&config.buffer_cond);
         pthread_mutex_unlock(&config.buffer_mutex);
@@ -1075,6 +1208,41 @@ static size_t wholeEntriesSegments(struct iovec iov[2], int *iovcnt) {
         }
     }
     return total;
+}
+
+// Length of the leading whole entries (up to and including the last
+// newline) in the len bytes of the ring at counter pos. Writer thread only.
+static size_t wholeEntriesPrefix(uint64_t pos, size_t len) {
+    struct iovec iov[2];
+    int iovcnt = circularBufferSegments(pos, len, iov);
+    for (int s = iovcnt - 1; s >= 0; s--) {
+        const char *base = iov[s].iov_base;
+        for (size_t i = iov[s].iov_len; i > 0; i--) {
+            if (base[i - 1] == '\n') {
+                size_t kept = i;
+                for (int k = 0; k < s; k++) {
+                    kept += iov[k].iov_len;
+                }
+                return kept;
+            }
+        }
+    }
+    return 0;
+}
+
+// Number of entries (newlines) in the len bytes of the ring at counter pos.
+static uint64_t countEntries(uint64_t pos, size_t len) {
+    struct iovec iov[2];
+    int iovcnt = circularBufferSegments(pos, len, iov);
+    uint64_t n = 0;
+    for (int s = 0; s < iovcnt; s++) {
+        const char *p = iov[s].iov_base, *end = p + iov[s].iov_len;
+        while ((p = memchr(p, '\n', (size_t)(end - p))) != NULL) {
+            n++;
+            p++;
+        }
+    }
+    return n;
 }
 
 // Count an entry dropped because the ring was full, and warn in the server

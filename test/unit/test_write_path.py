@@ -702,5 +702,116 @@ class FileWriteErrorTests(WritePathTestBase):
         self.assertEqual(info["audit_file_status"], "connected")
 
 
+class TcpOutageTests(WritePathTestBase):
+    """While the TCP receiver is down, entries stay in the buffer (with
+    tcp_buffer_on_disconnect yes) and are delivered after reconnecting.
+    Entries that are discarded are counted in INFO."""
+
+    def _listen(self, port=0):
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", port))
+        s.listen(1)
+        s.settimeout(10)
+        self.addCleanup(s.close)
+        return s, s.getsockname()[1]
+
+    def _start_tcp(self, extra=()):
+        lsock, port = self._listen()
+        client = self._start(self._tcp_config(port, ["audit.tcp_retry_interval_ms 100", *extra]))
+        conn, _ = lsock.accept()                 # module connects at startup
+        self.addCleanup(conn.close)
+        client.set("before", "v")
+        got = self._recv_until(conn, lambda d: b"key=before " in d, timeout=10)
+        self.assertIn("key=before ", got)
+        return client, lsock, conn, port
+
+    def _go_down(self, lsock, conn):
+        conn.close()
+        lsock.close()
+        time.sleep(0.2)                          # let the FIN arrive
+
+    def _info(self, field):
+        return self.client.info("audit")[field]
+
+    def test_entries_during_outage_are_delivered_after_reconnect(self):
+        client, lsock, conn, port = self._start_tcp()
+        self._go_down(lsock, conn)
+        wake0 = self._info("audit_buffer_writer_wakeups")
+        n = 200
+        for i in range(n):
+            client.set(f"during{i:04d}", "v")
+            time.sleep(0.002)
+        time.sleep(0.3)
+        self.assertEqual(self._info("audit_tcp_discarded_events"), 0)
+        self.assertGreater(self._info("audit_buffer_used_bytes"), 0, "entries were not kept")
+        # The writer waits for the next connect attempt; entries do not wake it.
+        self.assertLessEqual(self._info("audit_buffer_writer_wakeups") - wake0, 5)
+
+        lsock2, _ = self._listen(port)
+        conn2, _ = lsock2.accept()
+        self.addCleanup(conn2.close)
+        got = self._recv_until(conn2, lambda d: f"key=during{n - 1:04d} ".encode() in d, timeout=15)
+        keys = [l.split(" key=")[1].split()[0] for l in got.splitlines()
+                if " set result=" in l and " key=during" in l]
+        self.assertEqual(keys, [f"during{i:04d}" for i in range(n)])
+        self.assertEqual(self._info("audit_tcp_discarded_events"), 0)
+
+    def test_outage_with_buffering_off_discards_and_counts(self):
+        client, lsock, conn, port = self._start_tcp(["audit.tcp_buffer_on_disconnect no"])
+        self._go_down(lsock, conn)
+        n = 50
+        for i in range(n):
+            client.set(f"lost{i}", "v")
+        self.assertTrue(self._wait_for(lambda: self._info("audit_tcp_discarded_events") >= n, timeout=5),
+                        f"discarded {self._info('audit_tcp_discarded_events')} of {n}")
+        self.assertGreater(self._info("audit_tcp_discarded_bytes"), 0)
+
+        # With buffering off, entries are discarded until a connect attempt
+        # (made when there is data, at most every retry interval) succeeds.
+        lsock2, _ = self._listen(port)
+        lsock2.settimeout(0.05)
+        conn2 = None
+        deadline = time.time() + 10
+        while conn2 is None and time.time() < deadline:
+            client.set("knock", "v")
+            try:
+                conn2, _ = lsock2.accept()
+            except socket.timeout:
+                pass
+        self.assertIsNotNone(conn2, "module did not reconnect")
+        self.addCleanup(conn2.close)
+        client.set("after", "v")
+        got = self._recv_until(conn2, lambda d: b"key=after " in d, timeout=10)
+        self.assertIn("key=after ", got)
+        self.assertNotIn("key=lost", got)
+
+    def test_entries_are_discarded_once_reconnecting_gives_up(self):
+        client, lsock, conn, port = self._start_tcp(["audit.tcp_reconnect_on_failure no",
+                                                     "audit.tcp_max_retries 1"])
+        self._go_down(lsock, conn)
+        n = 50
+        for i in range(n):
+            client.set(f"gaveup{i}", "v")
+        self.assertTrue(self._wait_for(lambda: self._info("audit_tcp_discarded_events") >= n, timeout=5),
+                        f"discarded {self._info('audit_tcp_discarded_events')} of {n}")
+        self.assertTrue(self._wait_for(lambda: self._info("audit_buffer_used_bytes") < 1024, timeout=5))
+
+    def test_shutdown_during_outage_does_not_hang(self):
+        client, lsock, conn, port = self._start_tcp()
+        self._go_down(lsock, conn)
+        for i in range(100):
+            client.set(f"pending{i}", "v")
+        time.sleep(0.3)
+        self.assertGreater(self._info("audit_buffer_used_bytes"), 0)
+        # Time the server, not redis-py: its SHUTDOWN call retries and backs
+        # off after the server drops the connection.
+        with socket.create_connection(("127.0.0.1", self.port)) as s:
+            t0 = time.time()
+            s.sendall(b"*2\r\n$8\r\nSHUTDOWN\r\n$6\r\nNOSAVE\r\n")
+            self.proc.wait(timeout=10)
+        self.assertLess(time.time() - t0, 2)
+
+
 if __name__ == "__main__":
     unittest.main()
