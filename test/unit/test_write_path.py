@@ -259,7 +259,7 @@ class TimestampCacheTests(WritePathTestBase):
 
 
 class WriterSignallingTests(WritePathTestBase):
-    """Item 2: the writer is only signalled when it may be asleep."""
+    """The writer is only signalled when it is asleep, not while busy or lingering."""
 
     def _wakeups(self):
         return self.client.info("audit")["audit_buffer_writer_wakeups"]
@@ -290,6 +290,25 @@ class WriterSignallingTests(WritePathTestBase):
             time.sleep(0.1)
         after = self._wakeups()      # read before this INFO's own entry is queued
         self.assertEqual(after - before, 1 + 5)
+
+    def test_steady_stream_needs_almost_no_wakeups(self):
+        """Entries ~2 ms apart arrive while the writer is still lingering
+        (1 ms naps for up to 10 ms), so the nap timer picks them up and the
+        main thread does not have to signal."""
+        client = self._start(self._config())
+        self._commands_audited()
+        for i in range(20):                  # get the writer into its linger
+            client.set(f"warm{i}", "v")
+        before = self._wakeups()
+        n = 300
+        for i in range(n):
+            client.set(f"steady{i}", "v")
+            time.sleep(0.002)
+        after = self._wakeups()
+        self.assertLessEqual(after - before, n // 20, f"{after - before} wakeups for {n} entries")
+        self._stop()
+        written = sum(1 for l in self._lines() if " set result=" in l and " key=steady" in l)
+        self.assertEqual(written, n)
 
     def test_burst_needs_far_fewer_wakeups_than_entries(self):
         client = self._start(self._config())

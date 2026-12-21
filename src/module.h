@@ -39,7 +39,17 @@
 #define RESULT_MODE_FAILURES 1  // Subscribe to failure events only (zero success overhead)
 
 #define AUDIT_LOG_BUFFER_SIZE (1*1024*1024)   // 1MB buffer
-#define AUDIT_ENTRY_MAX 4096                  // max formatted entry, incl. newline + NUL
+#define AUDIT_ENTRY_MAX 4096
+/* When the ring empties, the writer naps AUDIT_WRITER_NAP_US at a time, for
+ * up to AUDIT_WRITER_LINGER_NAPS naps, before its long (1 s) sleep. The main
+ * thread does not signal a napping writer unless the ring reaches
+ * 1/AUDIT_WAKE_FILL_DIVISOR full, so a busy server almost never signals. */
+#define AUDIT_WRITER_NAP_US 1000
+#define AUDIT_WRITER_LINGER_NAPS 10
+#define AUDIT_WAKE_FILL_DIVISOR 4
+#define AUDIT_WRITER_AWAKE 0
+#define AUDIT_WRITER_ASLEEP 1
+#define AUDIT_WRITER_NAPPING 2                  // max formatted entry, incl. newline + NUL
 #define AUDIT_DROP_WARN_INTERVAL 10           // seconds between "buffer full" warnings
 
 // audit.write_batch_size: most bytes the writer takes from the ring per write
@@ -97,7 +107,7 @@ typedef struct AuditConfig {
       * monotonic byte counters, position = counter % buffer_size. */
      uint64_t buffer_written;       /* Bytes ever queued; main thread stores */
      uint64_t buffer_read;          /* Bytes ever consumed; writer stores */
-     int writer_sleeping;           /* Writer is waiting on buffer_cond */
+     int writer_sleeping;           /* AUDIT_WRITER_AWAKE/ASLEEP/NAPPING */
      pthread_t worker_thread;       /* Background worker thread */
      pthread_mutex_t buffer_mutex;  /* Buffer mutex */
      pthread_cond_t buffer_cond;    /* Buffer condition variable */

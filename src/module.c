@@ -581,6 +581,8 @@ static void *auditLogWorker(void *arg) {
         pthread_set_name_np(pthread_self(), "audit_logging");
     #endif
 
+    int idle_naps = 0;
+
     while (1) {
         struct iovec iov[2];
         int iovcnt;
@@ -591,25 +593,46 @@ static void *auditLogWorker(void *arg) {
             if (__atomic_load_n(&config.shutdown_flag, __ATOMIC_SEQ_CST)) {
                 break;
             }
-            /* Say we are going to sleep, then look again. The main thread
-             * publishes bytes and then reads writer_sleeping, both SEQ_CST,
-             * so at least one side sees the other: either we see the new
-             * bytes here, or it sees the flag and signals. Holding
-             * buffer_mutex from the check to the wait means that signal
-             * cannot arrive in between. The 1 s timeout is a backstop. */
+            /* Linger first: short naps the main thread does not interrupt
+             * (unless the ring fills up), so a steady stream of entries is
+             * picked up by the nap timer instead of a signal per burst.
+             * Only after AUDIT_WRITER_LINGER_NAPS idle naps do we sleep
+             * until signalled, with a 1 s backstop.
+             *
+             * Say how we are going to wait, then look again. The main
+             * thread publishes bytes and then reads writer_sleeping, both
+             * SEQ_CST, so at least one side sees the other: either we see
+             * the new bytes here, or it sees the flag and may signal.
+             * Holding buffer_mutex from the check to the wait means that
+             * signal cannot arrive in between. */
+            int napping = idle_naps < AUDIT_WRITER_LINGER_NAPS;
             pthread_mutex_lock(&config.buffer_mutex);
-            __atomic_store_n(&config.writer_sleeping, 1, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&config.writer_sleeping,
+                             napping ? AUDIT_WRITER_NAPPING : AUDIT_WRITER_ASLEEP,
+                             __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&config.buffer_written, __ATOMIC_SEQ_CST) == read_pos &&
                 !__atomic_load_n(&config.shutdown_flag, __ATOMIC_SEQ_CST)) {
                 struct timespec ts;
                 clock_gettime(CLOCK_REALTIME, &ts);
-                ts.tv_sec += 1;
+                if (napping) {
+                    ts.tv_nsec += AUDIT_WRITER_NAP_US * 1000L;
+                    if (ts.tv_nsec >= 1000000000L) {
+                        ts.tv_sec++;
+                        ts.tv_nsec -= 1000000000L;
+                    }
+                } else {
+                    ts.tv_sec += 1;
+                }
                 pthread_cond_timedwait(&config.buffer_cond, &config.buffer_mutex, &ts);
             }
-            __atomic_store_n(&config.writer_sleeping, 0, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&config.writer_sleeping, AUDIT_WRITER_AWAKE, __ATOMIC_SEQ_CST);
             pthread_mutex_unlock(&config.buffer_mutex);
+            if (napping) {
+                idle_naps++;
+            }
             continue;
         }
+        idle_naps = 0;
 
         /* Take the backlog, up to audit.write_batch_size, as whole entries,
          * and write it straight from the ring: the main thread only writes
@@ -915,12 +938,20 @@ static size_t circularBufferWrite(const char *data, size_t len) {
     return len;
 }
 
-// Signal the writer only if it has said it is going to sleep. While it is
-// busy it picks new bytes up by itself, so a busy server signals rarely.
-// Main thread only, after circularBufferWrite published the entry.
+// Signal the writer only if it is asleep, or napping while the ring is
+// filling up. While it is busy or napping it picks new bytes up by itself,
+// so a busy server signals rarely. Main thread only, after
+// circularBufferWrite published the entry.
 static inline void wakeWriterIfSleeping(void) {
-    if (__atomic_load_n(&config.writer_sleeping, __ATOMIC_SEQ_CST) &&
-        __atomic_exchange_n(&config.writer_sleeping, 0, __ATOMIC_SEQ_CST)) {
+    int state = __atomic_load_n(&config.writer_sleeping, __ATOMIC_SEQ_CST);
+    if (state == AUDIT_WRITER_AWAKE) {
+        return;
+    }
+    if (state == AUDIT_WRITER_NAPPING &&
+        ringUsed() < config.buffer_size / AUDIT_WAKE_FILL_DIVISOR) {
+        return;                    /* it will be back within one nap */
+    }
+    if (__atomic_exchange_n(&config.writer_sleeping, AUDIT_WRITER_AWAKE, __ATOMIC_SEQ_CST)) {
         pthread_mutex_lock(&config.buffer_mutex);
         pthread_cond_signal(&config.buffer_cond);
         pthread_mutex_unlock(&config.buffer_mutex);
