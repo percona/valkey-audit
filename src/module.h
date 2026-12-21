@@ -39,17 +39,20 @@
 #define RESULT_MODE_FAILURES 1  // Subscribe to failure events only (zero success overhead)
 
 #define AUDIT_LOG_BUFFER_SIZE (1*1024*1024)   // 1MB buffer
-#define AUDIT_ENTRY_MAX 4096
-/* When the ring empties, the writer naps AUDIT_WRITER_NAP_US at a time, for
- * up to AUDIT_WRITER_LINGER_NAPS naps, before its long (1 s) sleep. The main
- * thread does not signal a napping writer unless the ring reaches
- * 1/AUDIT_WAKE_FILL_DIVISOR full, so a busy server almost never signals. */
+#define AUDIT_ENTRY_MAX 4096                  // max formatted entry, incl. newline + NUL
+/* audit.writer_linger_ms: when the ring empties, the writer naps
+ * AUDIT_WRITER_NAP_US at a time for up to this long before its long (1 s)
+ * sleep. The main thread does not signal a napping writer unless the ring
+ * reaches 1/AUDIT_WAKE_FILL_DIVISOR full, so a busy server almost never
+ * signals. 0 = sleep as soon as the ring is empty. */
 #define AUDIT_WRITER_NAP_US 1000
-#define AUDIT_WRITER_LINGER_NAPS 10
+#define AUDIT_WRITER_LINGER_DEFAULT 10
+#define AUDIT_WRITER_LINGER_MIN 0
+#define AUDIT_WRITER_LINGER_MAX 1000
 #define AUDIT_WAKE_FILL_DIVISOR 4
 #define AUDIT_WRITER_AWAKE 0
 #define AUDIT_WRITER_ASLEEP 1
-#define AUDIT_WRITER_NAPPING 2                  // max formatted entry, incl. newline + NUL
+#define AUDIT_WRITER_NAPPING 2
 #define AUDIT_DROP_WARN_INTERVAL 10           // seconds between "buffer full" warnings
 
 // audit.write_batch_size: most bytes the writer takes from the ring per write
@@ -84,6 +87,7 @@ typedef struct AuditConfig {
     int ignore_internal_clients; // New flag to ignore internal clients
     int command_result_mode;        // RESULT_MODE_ALL or RESULT_MODE_FAILURES
     size_t write_batch_size;        // max bytes per writer batch (atomic access)
+    int writer_linger_ms;           // audit.writer_linger_ms (atomic access)
 
     /* TCP-specific settings */
     char *tcp_host;

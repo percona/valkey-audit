@@ -56,7 +56,8 @@ static AuditConfig config = {
     .shutdown_flag = 0,
     .ignore_internal_clients = 1,
     .command_result_mode = RESULT_MODE_FAILURES,
-    .write_batch_size = AUDIT_WRITE_BATCH_DEFAULT
+    .write_batch_size = AUDIT_WRITE_BATCH_DEFAULT,
+    .writer_linger_ms = AUDIT_WRITER_LINGER_DEFAULT
 };
 
 // Forward declarations
@@ -596,7 +597,7 @@ static void *auditLogWorker(void *arg) {
             /* Linger first: short naps the main thread does not interrupt
              * (unless the ring fills up), so a steady stream of entries is
              * picked up by the nap timer instead of a signal per burst.
-             * Only after AUDIT_WRITER_LINGER_NAPS idle naps do we sleep
+             * Only after audit.writer_linger_ms of idle naps do we sleep
              * until signalled, with a 1 s backstop.
              *
              * Say how we are going to wait, then look again. The main
@@ -605,7 +606,9 @@ static void *auditLogWorker(void *arg) {
              * the new bytes here, or it sees the flag and may signal.
              * Holding buffer_mutex from the check to the wait means that
              * signal cannot arrive in between. */
-            int napping = idle_naps < AUDIT_WRITER_LINGER_NAPS;
+            int linger_naps = __atomic_load_n(&config.writer_linger_ms, __ATOMIC_RELAXED) *
+                              1000 / AUDIT_WRITER_NAP_US;
+            int napping = idle_naps < linger_naps;
             pthread_mutex_lock(&config.buffer_mutex);
             __atomic_store_n(&config.writer_sleeping,
                              napping ? AUDIT_WRITER_NAPPING : AUDIT_WRITER_ASLEEP,
@@ -2705,6 +2708,21 @@ int setAuditWriteBatchSize(const char *name, long long new_val, void *privdata, 
     return VALKEYMODULE_OK;
 }
 
+long long getAuditWriterLingerMs(const char *name, void *privdata) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    return __atomic_load_n(&config.writer_linger_ms, __ATOMIC_RELAXED);
+}
+
+int setAuditWriterLingerMs(const char *name, long long new_val, void *privdata, ValkeyModuleString **err) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    VALKEYMODULE_NOT_USED(err);
+    /* Read by the writer thread each time the ring is empty */
+    __atomic_store_n(&config.writer_linger_ms, (int)new_val, __ATOMIC_RELAXED);
+    return VALKEYMODULE_OK;
+}
+
 long long getAuditPayloadMaxSize(const char *name, void *privdata) {
     VALKEYMODULE_NOT_USED(name);
     VALKEYMODULE_NOT_USED(privdata);
@@ -4457,6 +4475,14 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
            VALKEYMODULE_CONFIG_DEFAULT | VALKEYMODULE_CONFIG_MEMORY,
            AUDIT_WRITE_BATCH_MIN, AUDIT_WRITE_BATCH_MAX,
            getAuditWriteBatchSize, setAuditWriteBatchSize,
+           NULL, NULL) == VALKEYMODULE_ERR) {
+        return VALKEYMODULE_ERR;
+    }
+
+    if (ValkeyModule_RegisterNumericConfig(ctx, "writer_linger_ms", AUDIT_WRITER_LINGER_DEFAULT,
+           VALKEYMODULE_CONFIG_DEFAULT,
+           AUDIT_WRITER_LINGER_MIN, AUDIT_WRITER_LINGER_MAX,
+           getAuditWriterLingerMs, setAuditWriterLingerMs,
            NULL, NULL) == VALKEYMODULE_ERR) {
         return VALKEYMODULE_ERR;
     }

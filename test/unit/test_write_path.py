@@ -310,6 +310,43 @@ class WriterSignallingTests(WritePathTestBase):
         written = sum(1 for l in self._lines() if " set result=" in l and " key=steady" in l)
         self.assertEqual(written, n)
 
+    def test_writer_linger_ms_config(self):
+        client = self._start(self._config())
+        cfg = "audit.writer_linger_ms"
+        self.assertEqual(int(client.config_get(cfg)[cfg]), 10)
+        for good in ("0", "250", "1000"):
+            client.config_set(cfg, good)
+            self.assertEqual(client.config_get(cfg)[cfg], good)
+        for bad in ("-1", "1001", "soon"):
+            with self.subTest(value=bad), self.assertRaises(redis.exceptions.ResponseError):
+                client.config_set(cfg, bad)
+        self.assertEqual(client.config_get(cfg)[cfg], "1000")
+
+    def test_linger_zero_wakes_the_writer_per_entry(self):
+        """writer_linger_ms 0 is the behaviour without lingering: the writer
+        sleeps as soon as the ring is empty, so spaced entries each wake it."""
+        client = self._start(self._config(extra=["audit.writer_linger_ms 0"]))
+        self._commands_audited()
+        before = self._wakeups()
+        n = 100
+        for i in range(n):
+            client.set(f"nolinger{i}", "v")
+            time.sleep(0.002)
+        after = self._wakeups()
+        self.assertGreaterEqual(after - before, n * 9 // 10, f"{after - before} wakeups for {n} entries")
+
+    def test_linger_change_applies_at_runtime(self):
+        client = self._start(self._config(extra=["audit.writer_linger_ms 0"]))
+        self._commands_audited()
+        client.config_set("audit.writer_linger_ms", "50")
+        for i in range(20):
+            client.set(f"warm{i}", "v")
+        before = self._wakeups()
+        for i in range(100):
+            client.set(f"relinger{i}", "v")
+            time.sleep(0.002)
+        self.assertLessEqual(self._wakeups() - before, 5)
+
     def test_burst_needs_far_fewer_wakeups_than_entries(self):
         client = self._start(self._config())
         self._commands_audited()
