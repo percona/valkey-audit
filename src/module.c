@@ -1053,11 +1053,26 @@ void writeAuditLog(const char *format, ...) {
     writeAuditEntry(message, strlen(message));
 }
 
-static int formatEventText(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
+/* Formatted "YYYY-MM-DD HH:MM:SS" for the current second. localtime() takes
+ * glibc's global lock and, with TZ unset, stats /etc/localtime on every
+ * call, so it is only called when the second changes. Main thread only:
+ * every caller runs in a command or event callback. localtime() (not
+ * localtime_r) is kept so a change to /etc/localtime is still noticed. */
+static const char *auditTimestamp(void) {
+    static time_t cached_sec = (time_t)-1;
+    static char cached[26];
     time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
-    char timestamp[26];
-    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", tm_info);
+    if (now != cached_sec) {
+        struct tm *tm_info = localtime(&now);
+        if (!tm_info || strftime(cached, sizeof(cached), "%Y-%m-%d %H:%M:%S", tm_info) == 0)
+            cached[0] = '\0';
+        cached_sec = now;
+    }
+    return cached;
+}
+
+static int formatEventText(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
+    const char *timestamp = auditTimestamp();
 
     return snprintf(buffer, size, "[%s] [%s] %s result=%s duration_us=%lld keys_modified=%lld client_id=%llu username=%s client_ip=%s:%d server_hostname=%s%s%s%s%s",
              timestamp, category, command, flag, duration_us, dirty, client_id, username, client_ip, client_port, server_hostname,
@@ -1068,10 +1083,7 @@ static int formatEventText(char *buffer, size_t size, const char *category, cons
 }
 
 static int formatEventJson(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
-    time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
-    char timestamp[26];
-    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", tm_info);
+    const char *timestamp = auditTimestamp();
 
     return snprintf(buffer, size,
         "{\"timestamp\":\"%s\",\"category\":\"%s\",\"command\":\"%s\",\"command_args\":\"%s\",\"result\":\"%s\",\"duration_us\":%lld,\"keys_modified\":%lld,\"client_id\":%llu,\"username\":\"%s\",\"client_ip\":\"%s\",\"client_port\":%d,\"server_hostname\":\"%s\",\"error\":\"%s\"}",
@@ -1079,10 +1091,7 @@ static int formatEventJson(char *buffer, size_t size, const char *category, cons
 }
 
 static int formatEventCsv(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
-    time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
-    char timestamp[26];
-    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", tm_info);
+    const char *timestamp = auditTimestamp();
 
     char escaped_args[1024] = "";
     if (command_args) {

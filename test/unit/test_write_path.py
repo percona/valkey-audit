@@ -210,6 +210,54 @@ class EntryFormattingTests(WritePathTestBase):
         self.assertTrue(long_lines[0].endswith("\n"))
 
 
+class TimestampCacheTests(WritePathTestBase):
+    """The formatted timestamp is cached per second; it must still track the clock."""
+
+    # POSIX TZ string: needs no tzdata. Local time is UTC+05:30, so a wrong
+    # (UTC) or stale cached value shows up as a mismatch.
+    TZ = "AUD-5:30"
+    OFFSET = 5 * 3600 + 30 * 60
+    TS = re.compile(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
+
+    def _local(self, t):
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(int(t) + self.OFFSET))
+
+    def _check_tracks_clock(self, fmt):
+        self.env["TZ"] = self.TZ
+        self._start(self._config(fmt=fmt))
+        self._commands_audited()
+        bounds = {}
+        end = time.time() + 2.6
+        i = 0
+        while time.time() < end:
+            before = time.time()
+            self.client.set(f"tsk{i}", "v")
+            bounds[f"tsk{i}"] = (self._local(before), self._local(time.time()))
+            i += 1
+            time.sleep(0.05)
+        self._stop()
+        seen = set()
+        for line in self._lines():
+            m = re.search(r"tsk\d+", line)
+            if not m or m.group(0) not in bounds:
+                continue
+            ts = self.TS.search(line).group(1)
+            lo, hi = bounds.pop(m.group(0))
+            self.assertTrue(lo <= ts <= hi, f"{ts} not in [{lo}, {hi}]: {line!r}")
+            seen.add(ts)
+        self.assertEqual(bounds, {}, "some SETs were not audited")
+        self.assertGreaterEqual(len(seen), 3, f"timestamp did not advance: {sorted(seen)}")
+
+    def test_text_timestamp_tracks_clock(self):
+        self._check_tracks_clock("text")
+
+    def test_json_timestamp_tracks_clock(self):
+        self._check_tracks_clock("json")
+
+    def test_csv_timestamp_tracks_clock(self):
+        self._check_tracks_clock("csv")
+
+
 class WriterSignallingTests(WritePathTestBase):
     """Item 2: the writer is only signalled when it may be asleep."""
 
