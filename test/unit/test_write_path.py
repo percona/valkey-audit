@@ -503,13 +503,16 @@ class BatchedWriteTests(WritePathTestBase):
 
     def _drain_backlog(self, batch_size, n=8000):
         """Queue ~2 MB while the TCP receiver is stalled, then let it read.
-        Returns (received text, batches used to drain the backlog)."""
+        Returns (received text up to the last SET entry, batches used to
+        drain the backlog left once the writer stalled, batches used for all
+        of the SET entries)."""
         lsock, lport = self._tcp_sink()
         client = self._start(self._tcp_config(lport, [f"audit.write_batch_size {batch_size}"]))
         lsock.settimeout(10)
         conn, _ = lsock.accept()                         # module connects at startup
         self.addCleanup(conn.close)
 
+        batches_start = client.info("audit")["audit_buffer_writer_batches"]
         pipe = client.pipeline(transaction=False)
         for i in range(n):
             pipe.set(f"bk{i:05d}", "p" * 200)
@@ -520,23 +523,32 @@ class BatchedWriteTests(WritePathTestBase):
         last = f"key=bk{n - 1:05d} "
         text = self._recv_until(conn, lambda d: _has_line(d, last.encode()))
         self.assertIn(last, text, "not all entries arrived")
+        # The INFO calls are audited too. The second one's entry follows the
+        # last SET and may be only partly received, so ignore everything
+        # after the last SET.
+        text = text[:text.index("\n", text.index(last)) + 1]
         time.sleep(0.2)
-        batches = client.info("audit")["audit_buffer_writer_batches"] - batches0
+        batches_end = client.info("audit")["audit_buffer_writer_batches"]
 
         lines = text.splitlines(keepends=True)
         for line in lines:
             self.assertTrue(line.endswith("\n"))
         keys = [l.split(" key=")[1].split()[0] for l in lines if " key=bk" in l]
         self.assertEqual(keys, [f"bk{i:05d}" for i in range(n)])   # all, in order
-        return text, batches
+        return text, batches_end - batches0, batches_end - batches_start
 
     def test_large_batch_drains_backlog_in_few_writes(self):
-        _, batches = self._drain_backlog("1mb")
+        _, batches, _ = self._drain_backlog("1mb")
         self.assertLessEqual(batches, 6, f"{batches} batches for ~2 MB with 1 MB batches")
 
     def test_small_batch_needs_many_writes(self):
-        _, batches = self._drain_backlog("8kb")
-        self.assertGreaterEqual(batches, 100, f"{batches} batches for ~2 MB with 8 KB batches")
+        # Count from before the SETs: the kernel's socket buffers can take
+        # much of the backlog before the writer stalls. No batch is larger
+        # than 8 KB, so the SET entries alone need at least this many.
+        text, _, batches = self._drain_backlog("8kb")
+        set_bytes = sum(len(l.encode()) for l in text.splitlines(keepends=True) if " key=bk" in l)
+        self.assertGreaterEqual(batches, set_bytes // 8192,
+                                f"{batches} batches for {set_bytes} bytes with 8 KB batches")
 
 
     def test_batch_size_larger_than_buffer(self):
