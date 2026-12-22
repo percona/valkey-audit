@@ -497,11 +497,59 @@ static uint32_t getBuiltinCategoryForCommand(const char *cmd_str, size_t cmd_len
     return 0;
 }
 
+// Timed waits use the monotonic clock, so a step of the wall clock (NTP,
+// date -s) cannot stretch a wait: on CLOCK_REALTIME, setting the clock back
+// N seconds makes a wait in progress last N seconds longer.
+static void auditCondInit(pthread_cond_t *cond) {
+#if defined(__APPLE__)
+    pthread_cond_init(cond, NULL);      /* waits are relative, see below */
+#else
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(cond, &attr);
+    pthread_condattr_destroy(&attr);
+#endif
+}
+
+// Wait on a condition variable made by auditCondInit, with its mutex held,
+// for at most usec microseconds.
+static void auditCondWaitUs(pthread_cond_t *cond, pthread_mutex_t *mutex, long usec) {
+    struct timespec ts;
+#if defined(__APPLE__)
+    /* macOS has no pthread_condattr_setclock; relative waits do not follow
+     * the wall clock */
+    ts.tv_sec = usec / 1000000;
+    ts.tv_nsec = (usec % 1000000) * 1000L;
+    pthread_cond_timedwait_relative_np(cond, mutex, &ts);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += usec / 1000000;
+    ts.tv_nsec += (usec % 1000000) * 1000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(cond, mutex, &ts);
+#endif
+}
+
+// Rate limit for warnings: true on the first call, then at most once every
+// interval_s seconds (monotonic clock). *last_ms starts at 0.
+static int auditWarningDue(mstime_t *last_ms, int interval_s) {
+    mstime_t now = getMonotonicMs();
+    if (*last_ms != 0 && now - *last_ms < (mstime_t)interval_s * 1000) {
+        return 0;
+    }
+    *last_ms = now;
+    return 1;
+}
+
 // Helper functions for formatting and writing audit logs
 int initAuditLog(AuditConfig *config) {
     /* Initialize mutexes and condition variables */
     pthread_mutex_init(&config->buffer_mutex, NULL);
-    pthread_cond_init(&config->buffer_cond, NULL);
+    auditCondInit(&config->buffer_cond);
     
     /* Allocate buffer (ValkeyModule_Alloc does not return NULL: it stops the
      * server when out of memory) */
@@ -615,18 +663,8 @@ static void *auditLogWorker(void *arg) {
                              __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&config.buffer_written, __ATOMIC_SEQ_CST) == read_pos &&
                 !__atomic_load_n(&config.shutdown_flag, __ATOMIC_SEQ_CST)) {
-                struct timespec ts;
-                clock_gettime(CLOCK_REALTIME, &ts);
-                if (napping) {
-                    ts.tv_nsec += AUDIT_WRITER_NAP_US * 1000L;
-                    if (ts.tv_nsec >= 1000000000L) {
-                        ts.tv_sec++;
-                        ts.tv_nsec -= 1000000000L;
-                    }
-                } else {
-                    ts.tv_sec += 1;
-                }
-                pthread_cond_timedwait(&config.buffer_cond, &config.buffer_mutex, &ts);
+                auditCondWaitUs(&config.buffer_cond, &config.buffer_mutex,
+                                napping ? AUDIT_WRITER_NAP_US : 1000000L);
             }
             __atomic_store_n(&config.writer_sleeping, AUDIT_WRITER_AWAKE, __ATOMIC_SEQ_CST);
             pthread_mutex_unlock(&config.buffer_mutex);
@@ -1010,7 +1048,7 @@ static size_t wholeEntriesSegments(struct iovec iov[2], int *iovcnt) {
 // log: on the first drop, then at most once per AUDIT_DROP_WARN_INTERVAL
 // seconds with the drops since the last warning. Main thread only.
 static void noteBufferDrop(size_t len) {
-    static time_t last_warning = 0;
+    static mstime_t last_warning = 0;
     static uint64_t events_since = 0, bytes_since = 0;
 
     audit_metrics_buffer_drop(len);
@@ -1018,15 +1056,14 @@ static void noteBufferDrop(size_t len) {
     events_since++;
     bytes_since += len;
 
-    time_t now = time(NULL);
-    if (last_warning == 0 || now - last_warning >= AUDIT_DROP_WARN_INTERVAL) {
+    int first = last_warning == 0;
+    if (auditWarningDue(&last_warning, AUDIT_DROP_WARN_INTERVAL)) {
         ValkeyModule_Log(NULL, "warning",
             "Audit buffer full: dropped %llu audit entries (%llu bytes) %s. "
             "The audit destination is not keeping up; consider a larger audit.buffer_size. "
             "INFO audit shows buffer_dropped_events.",
             (unsigned long long)events_since, (unsigned long long)bytes_since,
-            last_warning == 0 ? "so far" : "since the last warning");
-        last_warning = now;
+            first ? "so far" : "since the last warning");
         events_since = 0;
         bytes_since = 0;
     }
