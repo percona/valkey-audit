@@ -40,13 +40,16 @@ typedef struct {
     uint64_t total_errors;      /**< Total write/send errors encountered */
     uint64_t exclusion_hits;    /**< Number of events excluded by rules */
     uint64_t writer_wakeups;    /**< Times the main thread signalled the writer thread */
-    uint64_t writer_batches;    /**< Batches the writer thread wrote out */
-    uint64_t file_write_errors; /**< Batches that could not be written to the audit file */
 
     // Circular buffer counters (see audit.buffer_size)
     uint64_t buffer_peak_used;      /**< Highest buffer_used seen since start/reset */
     uint64_t buffer_dropped_events; /**< Audit entries dropped because the buffer was full */
     uint64_t buffer_dropped_bytes;  /**< Bytes of those entries */
+
+    // Counters the writer thread updates, on a cache line of their own so
+    // that they do not share one with the main thread's per-entry counters
+    _Alignas(64) uint64_t writer_batches; /**< Batches the writer thread wrote out */
+    uint64_t file_write_errors; /**< Batches that could not be written to the audit file */
     
     // Protocol status array (indexed by protocol type)
     // Index 0 = FILE, Index 1 = SYSLOG, Index 2 = TCP

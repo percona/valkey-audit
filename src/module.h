@@ -104,15 +104,18 @@ typedef struct AuditConfig {
      time_t tcp_last_connect;       /* Last connection attempt time */
      int tcp_retry_count;           /* Current retry count */
      
-     /* Circular buffer */
+     /* Circular buffer: set before the writer starts, then read-only */
      char *buffer;                  /* Circular buffer for logs */
      size_t buffer_size;            /* Size of the buffer */
      /* Single producer (main thread), single consumer (writer thread):
-      * monotonic byte counters, position = counter % buffer_size. */
-     uint64_t buffer_written;       /* Bytes ever queued; main thread stores */
-     uint64_t buffer_read;          /* Bytes ever consumed; writer stores */
-     int writer_sleeping;           /* AUDIT_WRITER_AWAKE/ASLEEP/NAPPING */
-     pthread_t worker_thread;       /* Background worker thread */
+      * monotonic byte counters, position = counter % buffer_size.
+      * What each thread stores sits on a cache line of its own, so a store
+      * by one thread does not evict the fields above, which the main
+      * thread reads for every entry. */
+     _Alignas(64) uint64_t buffer_written; /* Bytes ever queued; main thread stores */
+     _Alignas(64) uint64_t buffer_read;    /* Bytes ever consumed; writer stores */
+     int writer_sleeping;           /* AUDIT_WRITER_AWAKE/ASLEEP/NAPPING; writer stores */
+     _Alignas(64) pthread_t worker_thread; /* Background worker thread */
      pthread_mutex_t buffer_mutex;  /* Buffer mutex */
      pthread_cond_t buffer_cond;    /* Buffer condition variable */
      int worker_started;            /* Worker thread created by initAuditLog */
