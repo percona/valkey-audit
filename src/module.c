@@ -52,7 +52,7 @@ static AuditConfig config = {
     .tcp_socket = -1,
     .tcp_connected = 0,
     .tcp_retry_count = 0,
-    .worker_running = 0,
+    .worker_started = 0,
     .shutdown_flag = 0,
     .ignore_internal_clients = 1,
     .command_result_mode = RESULT_MODE_FAILURES,
@@ -503,35 +503,38 @@ int initAuditLog(AuditConfig *config) {
     pthread_mutex_init(&config->buffer_mutex, NULL);
     pthread_cond_init(&config->buffer_cond, NULL);
     
-    /* Allocate buffer */
+    /* Allocate buffer (ValkeyModule_Alloc does not return NULL: it stops the
+     * server when out of memory) */
     config->buffer = ValkeyModule_Alloc(config->buffer_size);
-    if (!config->buffer) {
-        fprintf(stderr, "Failed to allocate audit log buffer\n");
-        return -1;
-    }
-    
+
     /* Start worker thread */
-    config->worker_running = 1;
-    
     if (pthread_create(&config->worker_thread, NULL, auditLogWorker, config) != 0) {
         fprintf(stderr, "Failed to create audit log worker thread\n");
         ValkeyModule_Free(config->buffer);
         config->buffer = NULL;
+        pthread_cond_destroy(&config->buffer_cond);
+        pthread_mutex_destroy(&config->buffer_mutex);
         return -1;
     }
-    
+    config->worker_started = 1;
+
     return 0;
 }
 
 void shutdownAuditLog(void) {
-    /* Signal worker thread to exit */
-    pthread_mutex_lock(&config.buffer_mutex);
-    __atomic_store_n(&config.shutdown_flag, 1, __ATOMIC_SEQ_CST);
-    pthread_cond_signal(&config.buffer_cond);
-    pthread_mutex_unlock(&config.buffer_mutex);
-    
-    /* Wait for worker thread to exit */
-    pthread_join(config.worker_thread, NULL);
+    /* Stop the worker thread, if initAuditLog started one, and free what
+     * only it uses */
+    if (config.worker_started) {
+        pthread_mutex_lock(&config.buffer_mutex);
+        __atomic_store_n(&config.shutdown_flag, 1, __ATOMIC_SEQ_CST);
+        pthread_cond_signal(&config.buffer_cond);
+        pthread_mutex_unlock(&config.buffer_mutex);
+        pthread_join(config.worker_thread, NULL);
+        config.worker_started = 0;
+
+        pthread_mutex_destroy(&config.buffer_mutex);
+        pthread_cond_destroy(&config.buffer_cond);
+    }
     
     /* Clean up resources */
     if (config.file_fd != -1) {
@@ -546,9 +549,6 @@ void shutdownAuditLog(void) {
     if (config.tcp_socket != -1) {
         closeTcp();
     }
-    
-    pthread_mutex_destroy(&config.buffer_mutex);
-    pthread_cond_destroy(&config.buffer_cond);
     
     if (config.buffer) {
         ValkeyModule_Free(config.buffer);

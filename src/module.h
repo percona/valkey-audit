@@ -115,7 +115,7 @@ typedef struct AuditConfig {
      pthread_t worker_thread;       /* Background worker thread */
      pthread_mutex_t buffer_mutex;  /* Buffer mutex */
      pthread_cond_t buffer_cond;    /* Buffer condition variable */
-     int worker_running;            /* Worker thread state */
+     int worker_started;            /* Worker thread created by initAuditLog */
      int shutdown_flag;             /* Signal to shutdown */
 } AuditConfig;
 
