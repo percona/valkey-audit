@@ -757,6 +757,39 @@ static void syslogSegments(struct iovec *iov, int iovcnt) {
     }
 }
 
+// A failed write to the audit file loses that batch. Count it, show the
+// file as in error in INFO, and warn in the server log on the first failure
+// and then at most every AUDIT_DROP_WARN_INTERVAL seconds, instead of once
+// per batch. Writer thread only.
+static void noteFileWrite(int ok) {
+    static int failing = 0;
+    static mstime_t last_warning = 0;
+    static uint64_t failures_since = 0;
+
+    if (ok) {
+        if (failing) {
+            failing = 0;
+            audit_metrics_set_status(AUDIT_PROTOCOL_FILE, AUDIT_STATUS_CONNECTED);
+        }
+        return;
+    }
+    int err = errno;
+    audit_metrics_file_write_error();
+    failures_since++;
+    if (!failing) {
+        failing = 1;
+        audit_metrics_set_status(AUDIT_PROTOCOL_FILE, AUDIT_STATUS_ERROR);
+    }
+    if (auditWarningDue(&last_warning, AUDIT_DROP_WARN_INTERVAL)) {
+        ValkeyModule_Log(NULL, "warning",
+            "Audit: writing to the audit log file failed: %s (%llu failed writes "
+            "since the last warning); the audit entries in them are lost. "
+            "INFO audit shows file_write_errors.",
+            strerror(err), (unsigned long long)failures_since);
+        failures_since = 0;
+    }
+}
+
 // Write one batch to the configured destination. Runs on the writer thread.
 static void writeBatch(struct iovec *iov, int iovcnt, size_t len) {
     if (len == 0) {
@@ -764,8 +797,8 @@ static void writeBatch(struct iovec *iov, int iovcnt, size_t len) {
     }
     switch (config.protocol) {
         case AUDIT_PROTOCOL_FILE:
-            if (config.file_fd != -1 && writevAll(config.file_fd, iov, iovcnt) != 0) {
-                fprintf(stderr, "Failed to write to audit log file: %s\n", strerror(errno));
+            if (config.file_fd != -1) {
+                noteFileWrite(writevAll(config.file_fd, iov, iovcnt) == 0);
             }
             break;
 

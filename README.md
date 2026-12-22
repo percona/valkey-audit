@@ -268,8 +268,11 @@ Audit entries are queued in a buffer of `audit.buffer_size` bytes and written by
 | `audit_buffer_dropped_bytes` | Bytes of those entries |
 | `audit_buffer_writer_wakeups` | Times the writer thread was woken |
 | `audit_buffer_writer_batches` | Batches the writer thread wrote |
+| `audit_file_write_errors` | Batches that could not be written to the audit file (for example, disk full); their entries are lost |
 
 An entry that does not fit is dropped whole, never written in part. Drops also count in `audit_total_errors`, and the server log gets a warning on the first drop and then at most every 10 seconds. If `audit_buffer_peak_used_bytes` approaches `audit_buffer_size`, or entries are dropped, the destination is not keeping up: raise `audit.buffer_size` or check the destination.
+
+A failed write to the audit file also counts in `audit_total_errors`, sets `audit_file_status` to `error` until a write succeeds again, and logs a warning in the server log on the first failure and then at most every 10 seconds.
 
 ## Manual Module Testing
 

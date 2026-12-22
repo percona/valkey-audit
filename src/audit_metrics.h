@@ -41,6 +41,7 @@ typedef struct {
     uint64_t exclusion_hits;    /**< Number of events excluded by rules */
     uint64_t writer_wakeups;    /**< Times the main thread signalled the writer thread */
     uint64_t writer_batches;    /**< Batches the writer thread wrote out */
+    uint64_t file_write_errors; /**< Batches that could not be written to the audit file */
 
     // Circular buffer counters (see audit.buffer_size)
     uint64_t buffer_peak_used;      /**< Highest buffer_used seen since start/reset */
@@ -101,6 +102,15 @@ static inline void audit_metrics_inc_writer_wakeup(void) {
 
 static inline void audit_metrics_inc_writer_batch(void) {
     __atomic_fetch_add(&g_metrics.writer_batches, 1, __ATOMIC_RELAXED);
+}
+
+/**
+ * @brief Record a batch the writer thread failed to write to the audit file.
+ * Also counts in total_errors.
+ */
+static inline void audit_metrics_file_write_error(void) {
+    __atomic_fetch_add(&g_metrics.file_write_errors, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_metrics.total_errors, 1, __ATOMIC_RELAXED);
 }
 
 /**

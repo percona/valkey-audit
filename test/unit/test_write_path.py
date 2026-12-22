@@ -661,5 +661,34 @@ class LockFreeRingTests(WritePathTestBase):
         self.assertGreater(info["audit_buffer_peak_used_bytes"], 0)
 
 
+class FileWriteErrorTests(WritePathTestBase):
+    """A failed write to the audit file is counted, shown and warned about
+    once, not printed once per batch."""
+
+    @unittest.skipUnless(os.path.exists("/dev/full"), "needs /dev/full")
+    def test_failed_file_writes_are_counted_and_warned_once(self):
+        client = self._start(self._config(protocol="file /dev/full"))
+        for i in range(20):                    # spaced out: several batches
+            client.set(f"full{i}", "v")
+            time.sleep(0.02)
+        self.assertTrue(self._wait_for(
+            lambda: client.info("audit")["audit_file_write_errors"] >= 2, timeout=5))
+        info = client.info("audit")
+        self.assertGreaterEqual(info["audit_total_errors"], info["audit_file_write_errors"])
+        self.assertEqual(info["audit_file_status"], "error")
+        self.assertLessEqual(info["audit_file_write_errors"], info["audit_buffer_writer_batches"])
+        warnings = [l for l in _read(self.server_log).splitlines()
+                    if "writing to the audit log file failed" in l]
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("No space left on device", warnings[0])
+
+        # A working file clears the error state.
+        client.config_set("audit.protocol", f"file {self.audit_log}")
+        client.set("after-full", "v")
+        self.assertTrue(self._wait_for(lambda: "key=after-full" in _read(self.audit_log)))
+        info = client.info("audit")
+        self.assertEqual(info["audit_file_status"], "connected")
+
+
 if __name__ == "__main__":
     unittest.main()

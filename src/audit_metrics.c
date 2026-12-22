@@ -68,6 +68,7 @@ void audit_metrics_reset(void) {
     g_metrics.exclusion_hits = 0;
     g_metrics.writer_wakeups = 0;
     g_metrics.writer_batches = 0;
+    g_metrics.file_write_errors = 0;
 
     // Buffer counters; the peak restarts from zero and rises with the next write
     __atomic_store_n(&g_metrics.buffer_peak_used, 0, __ATOMIC_RELAXED);
@@ -146,6 +147,8 @@ void AuditInfoFunc(ValkeyModuleInfoCtx *ctx, int for_crash_report) {
                                        __atomic_load_n(&g_metrics.writer_wakeups, __ATOMIC_RELAXED));
     ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_writer_batches",
                                        __atomic_load_n(&g_metrics.writer_batches, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "file_write_errors",
+                                       __atomic_load_n(&g_metrics.file_write_errors, __ATOMIC_RELAXED));
 
     // === Hash Table Statistics (from snapshot) ===
     ValkeyModule_InfoAddFieldLongLong(ctx, "hash_table_size", filter_stats.hash_table_size);
