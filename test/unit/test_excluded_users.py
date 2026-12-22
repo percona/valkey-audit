@@ -294,7 +294,8 @@ class ValkeyAuditExcludedUsersTests(unittest.TestCase):
         # Admin user should still be logged
         self.redis_admin.set("admin_key", "admin_value")
         
-        # Read log file
+        # Read log file (written by the writer thread, so give it time)
+        time.sleep(0.4)
         log_lines = self._read_log_file()
         
         # Check test users' commands should not be logged
@@ -1111,8 +1112,8 @@ class ValkeyAuditExcludedUsersTests(unittest.TestCase):
         config = self.redis_admin.execute_command("CONFIG GET AUDIT.*")
         
         # Check structure - Redis returns flat key-value pairs
-        self.assertEqual(len(config), 40,
-            f"Config should have 40 items (20 key-value pairs)\n"
+        self.assertEqual(len(config), 50,
+            f"Config should have 50 items (25 key-value pairs)\n"
             f"Actual ({len(config)} items): {list(config[i] for i in range(0, len(config), 2))}")
         
         # Convert flat array to dictionary (every two elements form a key-value pair)

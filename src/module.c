@@ -18,6 +18,7 @@
 #include <limits.h>
 /* for TCP */
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -43,27 +44,44 @@ static AuditConfig config = {
 
     /* Initialize fields that require runtime allocation to NULL/default values */
     .buffer = NULL,
-    .buffer_size = 16 * 1024 * 1024,  /* 16MB default */
-    .buffer_head = 0,
-    .buffer_tail = 0,
-    .buffer_used = 0,
+    .buffer_size = AUDIT_BUFFER_SIZE_DEFAULT,  /* audit.buffer_size; buffer allocated after LoadConfigs */
+    .buffer_written = 0,
+    .buffer_read = 0,
+    .writer_sleeping = 0,
     .file_fd = -1,
     .tcp_socket = -1,
     .tcp_connected = 0,
     .tcp_retry_count = 0,
-    .worker_running = 0,
+    .worker_started = 0,
     .shutdown_flag = 0,
     .ignore_internal_clients = 1,
-    .command_result_mode = RESULT_MODE_FAILURES
+    .command_result_mode = RESULT_MODE_FAILURES,
+    .write_batch_size = AUDIT_WRITE_BATCH_DEFAULT,
+    .writer_linger_ms = AUDIT_WRITER_LINGER_DEFAULT,
+    .buffer_full_policy = AUDIT_BUFFER_FULL_DROP,
+    .buffer_full_timeout_ms = AUDIT_BUFFER_FULL_TIMEOUT_DEFAULT
 };
 
 // Forward declarations
 static void *auditLogWorker(void *arg);
 static int connectTcp(void);
-static int writeToTcp(const char *data, size_t len);
 static void closeTcp(void);
 static size_t circularBufferWrite(const char *data, size_t len);
-static size_t circularBufferRead(char *dest, size_t max_len);
+static int circularBufferSegments(uint64_t pos, size_t len, struct iovec iov[2]);
+static size_t wholeEntriesSegments(struct iovec iov[2], int *iovcnt);
+/* What writeBatch did with a batch: `sent` bytes were handed to the
+ * destination; if fewer than the whole batch, keep_rest says whether the
+ * rest stays in the ring for a retry (1) or is discarded (0). */
+typedef struct {
+    size_t sent;
+    int keep_rest;
+} BatchResult;
+static int writevToTcp(struct iovec *iov, int iovcnt, size_t *sent);
+static BatchResult writeBatch(struct iovec *iov, int iovcnt, size_t len);
+static size_t wholeEntriesPrefix(uint64_t pos, size_t len);
+static uint64_t countEntries(uint64_t pos, size_t len);
+static void writerBackoff(void);
+static inline size_t ringUsed(void);
 
 static ClientUsernameEntry *username_hash[USERNAME_HASH_SIZE] = {0};
 
@@ -492,42 +510,95 @@ static uint32_t getBuiltinCategoryForCommand(const char *cmd_str, size_t cmd_len
     return 0;
 }
 
+// Timed waits use the monotonic clock, so a step of the wall clock (NTP,
+// date -s) cannot stretch a wait: on CLOCK_REALTIME, setting the clock back
+// N seconds makes a wait in progress last N seconds longer.
+static void auditCondInit(pthread_cond_t *cond) {
+#if defined(__APPLE__)
+    pthread_cond_init(cond, NULL);      /* waits are relative, see below */
+#else
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(cond, &attr);
+    pthread_condattr_destroy(&attr);
+#endif
+}
+
+// Wait on a condition variable made by auditCondInit, with its mutex held,
+// for at most usec microseconds.
+static void auditCondWaitUs(pthread_cond_t *cond, pthread_mutex_t *mutex, long usec) {
+    struct timespec ts;
+#if defined(__APPLE__)
+    /* macOS has no pthread_condattr_setclock; relative waits do not follow
+     * the wall clock */
+    ts.tv_sec = usec / 1000000;
+    ts.tv_nsec = (usec % 1000000) * 1000L;
+    pthread_cond_timedwait_relative_np(cond, mutex, &ts);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += usec / 1000000;
+    ts.tv_nsec += (usec % 1000000) * 1000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(cond, mutex, &ts);
+#endif
+}
+
+// Rate limit for warnings: true on the first call, then at most once every
+// interval_s seconds (monotonic clock). *last_ms starts at 0.
+static int auditWarningDue(mstime_t *last_ms, int interval_s) {
+    mstime_t now = getMonotonicMs();
+    if (*last_ms != 0 && now - *last_ms < (mstime_t)interval_s * 1000) {
+        return 0;
+    }
+    *last_ms = now;
+    return 1;
+}
+
 // Helper functions for formatting and writing audit logs
 int initAuditLog(AuditConfig *config) {
     /* Initialize mutexes and condition variables */
-    pthread_mutex_init(&config->log_mutex, NULL);
     pthread_mutex_init(&config->buffer_mutex, NULL);
-    pthread_cond_init(&config->buffer_cond, NULL);
+    auditCondInit(&config->buffer_cond);
+    auditCondInit(&config->space_cond);
     
-    /* Allocate buffer */
+    /* Allocate buffer (ValkeyModule_Alloc does not return NULL: it stops the
+     * server when out of memory) */
     config->buffer = ValkeyModule_Alloc(config->buffer_size);
-    if (!config->buffer) {
-        fprintf(stderr, "Failed to allocate audit log buffer\n");
-        return -1;
-    }
-    
+
     /* Start worker thread */
-    config->worker_running = 1;
-    
     if (pthread_create(&config->worker_thread, NULL, auditLogWorker, config) != 0) {
         fprintf(stderr, "Failed to create audit log worker thread\n");
         ValkeyModule_Free(config->buffer);
         config->buffer = NULL;
+        pthread_cond_destroy(&config->buffer_cond);
+        pthread_cond_destroy(&config->space_cond);
+        pthread_mutex_destroy(&config->buffer_mutex);
         return -1;
     }
-    
+    config->worker_started = 1;
+
     return 0;
 }
 
 void shutdownAuditLog(void) {
-    /* Signal worker thread to exit */
-    pthread_mutex_lock(&config.buffer_mutex);
-    config.shutdown_flag = 1;
-    pthread_cond_signal(&config.buffer_cond);
-    pthread_mutex_unlock(&config.buffer_mutex);
-    
-    /* Wait for worker thread to exit */
-    pthread_join(config.worker_thread, NULL);
+    /* Stop the worker thread, if initAuditLog started one, and free what
+     * only it uses */
+    if (config.worker_started) {
+        pthread_mutex_lock(&config.buffer_mutex);
+        __atomic_store_n(&config.shutdown_flag, 1, __ATOMIC_SEQ_CST);
+        pthread_cond_signal(&config.buffer_cond);
+        pthread_mutex_unlock(&config.buffer_mutex);
+        pthread_join(config.worker_thread, NULL);
+        config.worker_started = 0;
+
+        pthread_mutex_destroy(&config.buffer_mutex);
+        pthread_cond_destroy(&config.buffer_cond);
+        pthread_cond_destroy(&config.space_cond);
+    }
     
     /* Clean up resources */
     if (config.file_fd != -1) {
@@ -542,10 +613,6 @@ void shutdownAuditLog(void) {
     if (config.tcp_socket != -1) {
         closeTcp();
     }
-    
-    pthread_mutex_destroy(&config.log_mutex);
-    pthread_mutex_destroy(&config.buffer_mutex);
-    pthread_cond_destroy(&config.buffer_cond);
     
     if (config.buffer) {
         ValkeyModule_Free(config.buffer);
@@ -566,8 +633,7 @@ void shutdownAuditLog(void) {
 // Worker thread function
 static void *auditLogWorker(void *arg) {
     VALKEYMODULE_NOT_USED(arg);
-    char temp_buffer[8192];  /* Temporary buffer for reading from circular buffer */
-    
+
     #ifdef __linux__
         if (pthread_setname_np(pthread_self(), "audit_logging") != 0) {
         // Non-fatal, just log warning
@@ -580,111 +646,312 @@ static void *auditLogWorker(void *arg) {
         pthread_set_name_np(pthread_self(), "audit_logging");
     #endif
 
+    int idle_naps = 0;
+
     while (1) {
-        size_t bytes_read = 0;
-        
-        /* Wait for data or shutdown signal */
-        pthread_mutex_lock(&config.buffer_mutex);
-        while (config.buffer_used == 0 && !config.shutdown_flag) {
-            /* Wait with a timeout of 1 second */
-            struct timespec ts;
-            clock_gettime(CLOCK_REALTIME, &ts);
-            ts.tv_sec += 1;
-            pthread_cond_timedwait(&config.buffer_cond, &config.buffer_mutex, &ts);
-        }
-        
-        /* Check for shutdown */
-        if (config.shutdown_flag && config.buffer_used == 0) {
+        struct iovec iov[2];
+        int iovcnt;
+        uint64_t read_pos = __atomic_load_n(&config.buffer_read, __ATOMIC_RELAXED);
+        size_t used = (size_t)(__atomic_load_n(&config.buffer_written, __ATOMIC_ACQUIRE) - read_pos);
+
+        if (used == 0) {
+            if (__atomic_load_n(&config.shutdown_flag, __ATOMIC_SEQ_CST)) {
+                break;
+            }
+            /* Linger first: short naps the main thread does not interrupt
+             * (unless the ring fills up), so a steady stream of entries is
+             * picked up by the nap timer instead of a signal per burst.
+             * Only after audit.writer_linger_ms of idle naps do we sleep
+             * until signalled, with a 1 s backstop.
+             *
+             * Say how we are going to wait, then look again. The main
+             * thread publishes bytes and then reads writer_sleeping, both
+             * SEQ_CST, so at least one side sees the other: either we see
+             * the new bytes here, or it sees the flag and may signal.
+             * Holding buffer_mutex from the check to the wait means that
+             * signal cannot arrive in between. */
+            int linger_naps = __atomic_load_n(&config.writer_linger_ms, __ATOMIC_RELAXED) *
+                              1000 / AUDIT_WRITER_NAP_US;
+            int napping = idle_naps < linger_naps;
+            pthread_mutex_lock(&config.buffer_mutex);
+            __atomic_store_n(&config.writer_sleeping,
+                             napping ? AUDIT_WRITER_NAPPING : AUDIT_WRITER_ASLEEP,
+                             __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&config.buffer_written, __ATOMIC_SEQ_CST) == read_pos &&
+                !__atomic_load_n(&config.shutdown_flag, __ATOMIC_SEQ_CST)) {
+                auditCondWaitUs(&config.buffer_cond, &config.buffer_mutex,
+                                napping ? AUDIT_WRITER_NAP_US : 1000000L);
+            }
+            __atomic_store_n(&config.writer_sleeping, AUDIT_WRITER_AWAKE, __ATOMIC_SEQ_CST);
             pthread_mutex_unlock(&config.buffer_mutex);
-            break;
+            if (napping) {
+                idle_naps++;
+            }
+            continue;
         }
-        
-        /* Read data from circular buffer */
-        bytes_read = circularBufferRead(temp_buffer, sizeof(temp_buffer) - 1);
-        pthread_mutex_unlock(&config.buffer_mutex);
-        
-        if (bytes_read > 0) {
-            /* Ensure null-termination */
-            temp_buffer[bytes_read] = '\0';
-            
-            /* Process based on protocol */
-            switch (config.protocol) {
-                case AUDIT_PROTOCOL_FILE:
-                    /* Write to file */
-                    if (config.file_fd != -1) {
-                        ssize_t written = 0;
-                        size_t remaining = bytes_read;
-                        
-                        while (remaining > 0) {
-                            written = write(config.file_fd, temp_buffer + (bytes_read - remaining), remaining);
-                            if (written <= 0) {
-                                if (errno == EINTR) continue;
-                                /* Handle write error */
-                                fprintf(stderr, "Failed to write to audit log file: %s\n", strerror(errno));
-                                break;
-                            }
-                            remaining -= written;
-                        }
-                    }
-                    break;
-                    
-                case AUDIT_PROTOCOL_SYSLOG:
-                    /* Send to syslog - split by lines */
-                    {
-                        char *line_start = temp_buffer;
-                        char *line_end;
-                        
-                        while (line_start < temp_buffer + bytes_read) {
-                            line_end = strchr(line_start, '\n');
-                            if (!line_end) {
-                                /* Last line without newline */
-                                syslog(config.syslog_priority | config.syslog_facility, "%s", line_start);
-                                break;
-                            }
-                            
-                            *line_end = '\0';  /* Temporarily replace newline with null terminator */
-                            syslog(config.syslog_priority | config.syslog_facility, "%s", line_start);
-                            *line_end = '\n';  /* Restore newline */
-                            
-                            line_start = line_end + 1;
-                        }
-                    }
-                    break;
-                    
-                case AUDIT_PROTOCOL_TCP:
-                    /* Send to TCP endpoint */
-                    if (!config.tcp_connected) {
-                        /* Try to connect if not connected */
-                        time_t now = time(NULL);
-                        if (config.tcp_last_connect == 0 || 
-                            now - config.tcp_last_connect > config.tcp_retry_interval_ms / 1000) {
-                            if (connectTcp() == 0) {
-                                config.tcp_connected = 1;
-                                config.tcp_retry_count = 0;
-                            } else {
-                                config.tcp_retry_count++;
-                                config.tcp_last_connect = now;
-                            }
-                        }
-                    }
-                    
-                    if (config.tcp_connected) {
-                        /* Send data if connected */
-                        if (writeToTcp(temp_buffer, bytes_read) < 0) {
-                            config.tcp_connected = 0;
-                            closeTcp();
-                        }
-                    } else if (!config.tcp_buffer_on_disconnect) {
-                        /* Discard data if not buffering during disconnect */
-                        fprintf(stderr, "TCP disconnected and buffering disabled, discarding %zu bytes\n", bytes_read);
-                    }
-                    
-                    break;
+        idle_naps = 0;
+
+        /* Take the backlog, up to audit.write_batch_size, as whole entries,
+         * and write it straight from the ring: the main thread only writes
+         * into free space, and [read_pos, read_pos + batch_len) stays ours
+         * until buffer_read moves past it below. */
+        size_t batch_max = __atomic_load_n(&config.write_batch_size, __ATOMIC_RELAXED);
+        size_t batch_len = used < batch_max ? used : batch_max;
+        iovcnt = circularBufferSegments(read_pos, batch_len, iov);
+        batch_len = wholeEntriesSegments(iov, &iovcnt);
+
+        BatchResult res = writeBatch(iov, iovcnt, batch_len);
+        audit_metrics_inc_writer_batch();
+
+        size_t consume = batch_len;
+        if (res.sent < batch_len) {
+            /* Only whole entries count as delivered; a partly sent entry is
+             * sent again whole (the receiver may see its first part twice). */
+            size_t delivered = wholeEntriesPrefix(read_pos, res.sent);
+            int shutting_down = __atomic_load_n(&config.shutdown_flag, __ATOMIC_SEQ_CST);
+            if (res.keep_rest && !shutting_down) {
+                consume = delivered;
+            } else {
+                size_t lost = batch_len - delivered;
+                audit_metrics_tcp_discard(countEntries(read_pos + delivered, lost), lost);
+                audit_metrics_inc_error();
+                if (shutting_down && res.keep_rest) {
+                    /* Destination still down at shutdown: give up on the rest. */
+                    size_t rest = ringUsed() - batch_len;
+                    audit_metrics_tcp_discard(countEntries(read_pos + batch_len, rest), rest);
+                    consume = batch_len + rest;
+                    fprintf(stderr, "Audit: TCP destination down at shutdown, "
+                            "discarding %zu undelivered bytes\n", lost + rest);
+                }
             }
         }
+
+        /* Hand the space back only after the bytes have been written. */
+        if (consume > 0) {
+            /* SEQ_CST pairs with the main thread's store to producer_waiting
+             * (see waitForBufferSpace): either it sees the space, or we see
+             * it waiting and signal. */
+            __atomic_store_n(&config.buffer_read, read_pos + consume, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&config.producer_waiting, __ATOMIC_SEQ_CST)) {
+                pthread_mutex_lock(&config.buffer_mutex);
+                pthread_cond_signal(&config.space_cond);
+                pthread_mutex_unlock(&config.buffer_mutex);
+            }
+        }
+        if (consume < batch_len) {
+            writerBackoff();        /* destination down: wait for the next retry */
+        }
     }
-    
+
     return NULL;
+}
+
+// Wait until the next TCP connect attempt is due, or shutdown. The main
+// thread does not signal the writer in this state: new entries cannot be
+// delivered before then anyway, so an outage costs the main thread nothing.
+static void writerBackoff(void) {
+    long long wait_ms = config.tcp_last_connect_ms + config.tcp_retry_interval_ms - getMonotonicMs();
+    if (wait_ms < 1) {
+        wait_ms = 1;
+    }
+    pthread_mutex_lock(&config.buffer_mutex);
+    __atomic_store_n(&config.writer_sleeping, AUDIT_WRITER_BACKOFF, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&config.shutdown_flag, __ATOMIC_SEQ_CST)) {
+        auditCondWaitUs(&config.buffer_cond, &config.buffer_mutex, (long)wait_ms * 1000L);
+    }
+    __atomic_store_n(&config.writer_sleeping, AUDIT_WRITER_AWAKE, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&config.buffer_mutex);
+}
+
+// Write all of iov to fd, retrying on EINTR and short writes.
+static int writevAll(int fd, struct iovec *iov, int iovcnt) {
+    while (iovcnt > 0) {
+        ssize_t n = writev(fd, iov, iovcnt);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
+        while (iovcnt > 0 && (size_t)n >= iov[0].iov_len) {
+            n -= (ssize_t)iov[0].iov_len;
+            iov++;
+            iovcnt--;
+        }
+        if (iovcnt > 0) {
+            iov[0].iov_base = (char *)iov[0].iov_base + n;
+            iov[0].iov_len -= (size_t)n;
+        }
+    }
+    return 0;
+}
+
+// Send one line (without its newline) to syslog.
+static void syslogLine(const char *line, size_t len) {
+    syslog(config.syslog_priority | config.syslog_facility, "%.*s", (int)len, line);
+}
+
+// Send every line in the segments to syslog, one message per line. A line
+// that wraps from the end of the ring to its start is copied once.
+static void syslogSegments(struct iovec *iov, int iovcnt) {
+    char wrapped[AUDIT_ENTRY_MAX];
+    size_t carry = 0;                       /* bytes of a wrapped line in `wrapped` */
+
+    for (int s = 0; s < iovcnt; s++) {
+        const char *p = iov[s].iov_base;
+        const char *end = p + iov[s].iov_len;
+        while (p < end) {
+            const char *nl = memchr(p, '\n', (size_t)(end - p));
+            size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+            if (carry > 0 || (!nl && s + 1 < iovcnt)) {
+                /* Part of a line that continues in the next segment */
+                size_t room = sizeof(wrapped) - carry;
+                size_t take = len < room ? len : room;
+                memcpy(wrapped + carry, p, take);
+                carry += take;
+                if (nl) {
+                    syslogLine(wrapped, carry);
+                    carry = 0;
+                }
+            } else {
+                syslogLine(p, len);
+            }
+            p += len + (nl ? 1 : 0);
+        }
+    }
+    if (carry > 0) {
+        syslogLine(wrapped, carry);         /* final line without newline */
+    }
+}
+
+// A failed write to the audit file loses that batch. Count it, show the
+// file as in error in INFO, and warn in the server log on the first failure
+// and then at most every AUDIT_DROP_WARN_INTERVAL seconds, instead of once
+// per batch. Writer thread only.
+static void noteFileWrite(int ok) {
+    static int failing = 0;
+    static mstime_t last_warning = 0;
+    static uint64_t failures_since = 0;
+
+    if (ok) {
+        if (failing) {
+            failing = 0;
+            audit_metrics_set_status(AUDIT_PROTOCOL_FILE, AUDIT_STATUS_CONNECTED);
+        }
+        return;
+    }
+    int err = errno;
+    audit_metrics_file_write_error();
+    failures_since++;
+    if (!failing) {
+        failing = 1;
+        audit_metrics_set_status(AUDIT_PROTOCOL_FILE, AUDIT_STATUS_ERROR);
+    }
+    if (auditWarningDue(&last_warning, AUDIT_DROP_WARN_INTERVAL)) {
+        ValkeyModule_Log(NULL, "warning",
+            "Audit: writing to the audit log file failed: %s (%llu failed writes "
+            "since the last warning); the audit entries in them are lost. "
+            "INFO audit shows file_write_errors.",
+            strerror(err), (unsigned long long)failures_since);
+        failures_since = 0;
+    }
+}
+
+// Has the module stopped trying to reconnect (tcp_reconnect_on_failure no
+// and tcp_max_retries used up)? Mirrors the check in connectTcp().
+static int tcpGaveUp(void) {
+    return !config.tcp_reconnect_on_failure && config.tcp_max_retries > 0 &&
+           config.tcp_retry_count >= config.tcp_max_retries;
+}
+
+// Did the receiver close the connection? Checked before each batch, so a
+// closed connection is noticed before data is written into it and lost.
+static int tcpPeerClosed(void) {
+    struct pollfd pfd;
+    pfd.fd = config.tcp_socket;
+    pfd.events = POLLIN;
+#ifdef POLLRDHUP
+    pfd.events |= POLLRDHUP;
+#endif
+    pfd.revents = 0;
+    if (poll(&pfd, 1, 0) <= 0) {
+        return 0;
+    }
+    short closed = POLLERR | POLLHUP;
+#ifdef POLLRDHUP
+    closed |= POLLRDHUP;
+#endif
+    if (pfd.revents & closed) {
+        return 1;
+    }
+    if (pfd.revents & POLLIN) {
+        char c;
+        ssize_t n = recv(config.tcp_socket, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+        return n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
+    }
+    return 0;
+}
+
+// Connect if not connected and an attempt is due.
+static void tcpMaybeConnect(void) {
+    long long now = getMonotonicMs();
+    if (config.tcp_last_connect_ms != 0 &&
+        now - config.tcp_last_connect_ms < config.tcp_retry_interval_ms) {
+        return;
+    }
+    config.tcp_last_connect_ms = now;
+    if (connectTcp() == 0) {
+        config.tcp_connected = 1;
+        config.tcp_retry_count = 0;
+    } else {
+        config.tcp_retry_count++;
+    }
+}
+
+// Write one batch to the configured destination. Runs on the writer thread.
+static BatchResult writeBatch(struct iovec *iov, int iovcnt, size_t len) {
+    BatchResult res = { len, 0 };
+    if (len == 0) {
+        return res;
+    }
+    switch (config.protocol) {
+        case AUDIT_PROTOCOL_FILE:
+            if (config.file_fd != -1) {
+                noteFileWrite(writevAll(config.file_fd, iov, iovcnt) == 0);
+            }
+            break;
+
+        case AUDIT_PROTOCOL_SYSLOG:
+            syslogSegments(iov, iovcnt);
+            break;
+
+        case AUDIT_PROTOCOL_TCP:
+            if (config.tcp_connected && tcpPeerClosed()) {
+                fprintf(stderr, "TCP audit server %s:%d closed the connection\n",
+                        config.tcp_host, config.tcp_port);
+                closeTcp();
+            }
+            if (!config.tcp_connected) {
+                tcpMaybeConnect();
+            }
+            if (config.tcp_connected) {
+                size_t sent = 0;
+                if (writevToTcp(iov, iovcnt, &sent) == 0) {
+                    return res;
+                }
+                closeTcp();
+                res.sent = sent;
+            } else {
+                res.sent = 0;
+            }
+            /* Not (all) delivered: keep the rest for the next connection,
+             * unless buffering is off or the module has given up. */
+            res.keep_rest = config.tcp_buffer_on_disconnect && !tcpGaveUp();
+            break;
+    }
+    return res;
 }
 
 // Connect to TCP server
@@ -790,43 +1057,52 @@ static int connectTcp(void) {
     return -1;
 }
 
-// Write data to TCP connection
-static int writeToTcp(const char *data, size_t len) {
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+// Send a batch to the TCP connection. *sent is set to the bytes the kernel
+// accepted, also when the send fails part way.
+static int writevToTcp(struct iovec *iov, int iovcnt, size_t *sent) {
+    *sent = 0;
     if (config.tcp_socket == -1) {
         audit_metrics_set_status(AUDIT_PROTOCOL_TCP, AUDIT_STATUS_DISCONNECTED);
         return -1;
     }
-    
-    size_t total_sent = 0;
-    ssize_t sent;
-    
-    /* Set write timeout */
+
     struct timeval timeout;
     timeout.tv_sec = config.tcp_timeout_ms / 1000;
     timeout.tv_usec = (config.tcp_timeout_ms % 1000) * 1000;
     setsockopt(config.tcp_socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-    
-    /* Send data */
-    while (total_sent < len) {
-        sent = send(config.tcp_socket, data + total_sent, len - total_sent, 0);
-        
-        if (sent <= 0) {
-            if (errno == EINTR) {
-                continue;  /* Retry on interrupt */
-            }
-            
-            fprintf(stderr, "TCP send error: %s\n", strerror(errno));
+
+    while (iovcnt > 0) {
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = iov;
+        msg.msg_iovlen = iovcnt;
+        ssize_t n = sendmsg(config.tcp_socket, &msg, MSG_NOSIGNAL);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            fprintf(stderr, "TCP send error: %s\n", n < 0 ? strerror(errno) : "no progress");
             audit_metrics_inc_error();
             audit_metrics_set_status(AUDIT_PROTOCOL_TCP, AUDIT_STATUS_ERROR);
-
             return -1;
         }
-        
-        total_sent += sent;
+        *sent += (size_t)n;
+        while (iovcnt > 0 && (size_t)n >= iov[0].iov_len) {
+            n -= (ssize_t)iov[0].iov_len;
+            iov++;
+            iovcnt--;
+        }
+        if (iovcnt > 0) {
+            iov[0].iov_base = (char *)iov[0].iov_base + n;
+            iov[0].iov_len -= (size_t)n;
+        }
     }
-    
-    audit_metrics_set_status(AUDIT_PROTOCOL_TCP, AUDIT_STATUS_CONNECTED);
 
+    audit_metrics_set_status(AUDIT_PROTOCOL_TCP, AUDIT_STATUS_CONNECTED);
     return 0;
 }
 
@@ -840,163 +1116,293 @@ static void closeTcp(void) {
     config.tcp_connected = 0;
 }
 
-// Write data to circular buffer
+// Monotonic clock in microseconds
+static long long ustime_monotonic(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+// Bytes queued and not yet written. Read buffer_read first: buffer_written
+// only grows, so the difference can never be negative.
+static inline size_t ringUsed(void) {
+    uint64_t r = __atomic_load_n(&config.buffer_read, __ATOMIC_ACQUIRE);
+    uint64_t w = __atomic_load_n(&config.buffer_written, __ATOMIC_ACQUIRE);
+    return (size_t)(w - r);
+}
+
+// Copy one entry into the ring and publish it. Main thread only: it is the
+// single producer, so no lock is needed. Returns len, or 0 if it does not fit.
 static size_t circularBufferWrite(const char *data, size_t len) {
     if (!config.buffer || len == 0) {
         return 0;
     }
-    
-    /* Check if buffer is full */
-    if (config.buffer_used == config.buffer_size) {
+
+    uint64_t w = __atomic_load_n(&config.buffer_written, __ATOMIC_RELAXED);
+    uint64_t r = __atomic_load_n(&config.buffer_read, __ATOMIC_ACQUIRE);
+    size_t used = (size_t)(w - r);
+
+    /* Whole entries only: an entry that does not fit is dropped by the
+     * caller rather than queued in part, which would leave a broken line. */
+    if (len > config.buffer_size - used) {
         return 0;
     }
-    
-    /* Calculate available space */
-    size_t available = config.buffer_size - config.buffer_used;
-    size_t to_write = (len > available) ? available : len;
-    
-    /* Handle wrap-around if needed */
-    if (config.buffer_head + to_write <= config.buffer_size) {
-        /* Simple case: no wrap-around */
-        memcpy(config.buffer + config.buffer_head, data, to_write);
-        config.buffer_head = (config.buffer_head + to_write) % config.buffer_size;
+
+    size_t head = (size_t)(w % config.buffer_size);
+    size_t first = config.buffer_size - head;
+    if (len <= first) {
+        memcpy(config.buffer + head, data, len);
     } else {
-        /* Wrap-around case */
-        size_t first_chunk = config.buffer_size - config.buffer_head;
-        size_t second_chunk = to_write - first_chunk;
-        
-        /* Write first chunk to end of buffer */
-        memcpy(config.buffer + config.buffer_head, data, first_chunk);
-        
-        /* Write second chunk to beginning of buffer */
-        memcpy(config.buffer, data + first_chunk, second_chunk);
-        
-        config.buffer_head = second_chunk;
+        memcpy(config.buffer + head, data, first);
+        memcpy(config.buffer, data + first, len - first);
     }
-    
-    config.buffer_used += to_write;
-    return to_write;
+
+    /* SEQ_CST, not just RELEASE: it pairs with the writer's store to
+     * writer_sleeping (see wakeWriterIfSleeping and auditLogWorker). */
+    __atomic_store_n(&config.buffer_written, w + len, __ATOMIC_SEQ_CST);
+    audit_metrics_update_buffer_peak(used + len);
+    return len;
 }
 
-// Read data from circular buffer
-static size_t circularBufferRead(char *dest, size_t max_len) {
-    if (!config.buffer || config.buffer_used == 0 || max_len == 0) {
+// Signal the writer only if it is asleep, or napping while the ring is
+// filling up. While it is busy or napping it picks new bytes up by itself,
+// so a busy server signals rarely. Main thread only, after
+// circularBufferWrite published the entry.
+static inline void wakeWriterIfSleeping(void) {
+    int state = __atomic_load_n(&config.writer_sleeping, __ATOMIC_SEQ_CST);
+    if (state == AUDIT_WRITER_AWAKE || state == AUDIT_WRITER_BACKOFF) {
+        return;                    /* busy, or waiting for the destination */
+    }
+    if (state == AUDIT_WRITER_NAPPING &&
+        ringUsed() < config.buffer_size / AUDIT_WAKE_FILL_DIVISOR) {
+        return;                    /* it will be back within one nap */
+    }
+    if (__atomic_compare_exchange_n(&config.writer_sleeping, &state, AUDIT_WRITER_AWAKE,
+                                    0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        pthread_mutex_lock(&config.buffer_mutex);
+        pthread_cond_signal(&config.buffer_cond);
+        pthread_mutex_unlock(&config.buffer_mutex);
+        audit_metrics_inc_writer_wakeup();
+    }
+}
+
+// Describe len bytes of the ring starting at counter pos as one or two
+// segments, without copying. Writer thread only.
+static int circularBufferSegments(uint64_t pos, size_t len, struct iovec iov[2]) {
+    if (!config.buffer || len == 0) {
         return 0;
     }
-    
-    /* Calculate amount to read */
-    size_t to_read = (max_len > config.buffer_used) ? config.buffer_used : max_len;
-    
-    /* Handle wrap-around if needed */
-    if (config.buffer_tail + to_read <= config.buffer_size) {
-        /* Simple case: no wrap-around */
-        memcpy(dest, config.buffer + config.buffer_tail, to_read);
-        config.buffer_tail = (config.buffer_tail + to_read) % config.buffer_size;
-    } else {
-        /* Wrap-around case */
-        size_t first_chunk = config.buffer_size - config.buffer_tail;
-        size_t second_chunk = to_read - first_chunk;
-        
-        /* Read first chunk from end of buffer */
-        memcpy(dest, config.buffer + config.buffer_tail, first_chunk);
-        
-        /* Read second chunk from beginning of buffer */
-        memcpy(dest + first_chunk, config.buffer, second_chunk);
-        
-        config.buffer_tail = second_chunk;
+    size_t tail = (size_t)(pos % config.buffer_size);
+    size_t first = config.buffer_size - tail;
+    iov[0].iov_base = config.buffer + tail;
+    if (len <= first) {
+        iov[0].iov_len = len;
+        return 1;
     }
-    
-    config.buffer_used -= to_read;
-    return to_read;
+    iov[0].iov_len = first;
+    iov[1].iov_base = config.buffer;
+    iov[1].iov_len = len - first;
+    return 2;
 }
 
-void writeAuditLog(const char *format, ...) {
-    if (!config.enabled || !config.protocol_ready || !format) {
+// Trim the segments to the leading whole entries (up to and including the
+// last newline) and return their total length. If there is no newline at
+// all, keep everything, so the writer can never stall on a chunk.
+static size_t wholeEntriesSegments(struct iovec iov[2], int *iovcnt) {
+    size_t total = 0;
+    for (int s = 0; s < *iovcnt; s++) {
+        total += iov[s].iov_len;
+    }
+    for (int s = *iovcnt - 1; s >= 0; s--) {
+        const char *base = iov[s].iov_base;
+        for (size_t i = iov[s].iov_len; i > 0; i--) {
+            if (base[i - 1] == '\n') {
+                iov[s].iov_len = i;
+                *iovcnt = s + 1;
+                size_t kept = 0;
+                for (int k = 0; k <= s; k++) {
+                    kept += iov[k].iov_len;
+                }
+                return kept;
+            }
+        }
+    }
+    return total;
+}
+
+// Length of the leading whole entries (up to and including the last
+// newline) in the len bytes of the ring at counter pos. Writer thread only.
+static size_t wholeEntriesPrefix(uint64_t pos, size_t len) {
+    struct iovec iov[2];
+    int iovcnt = circularBufferSegments(pos, len, iov);
+    for (int s = iovcnt - 1; s >= 0; s--) {
+        const char *base = iov[s].iov_base;
+        for (size_t i = iov[s].iov_len; i > 0; i--) {
+            if (base[i - 1] == '\n') {
+                size_t kept = i;
+                for (int k = 0; k < s; k++) {
+                    kept += iov[k].iov_len;
+                }
+                return kept;
+            }
+        }
+    }
+    return 0;
+}
+
+// Number of entries (newlines) in the len bytes of the ring at counter pos.
+static uint64_t countEntries(uint64_t pos, size_t len) {
+    struct iovec iov[2];
+    int iovcnt = circularBufferSegments(pos, len, iov);
+    uint64_t n = 0;
+    for (int s = 0; s < iovcnt; s++) {
+        const char *p = iov[s].iov_base, *end = p + iov[s].iov_len;
+        while ((p = memchr(p, '\n', (size_t)(end - p))) != NULL) {
+            n++;
+            p++;
+        }
+    }
+    return n;
+}
+
+// audit.buffer_full_policy block: wait up to audit.buffer_full_timeout_ms
+// for room for len bytes. Main thread only. Returns 1 if there is room.
+// The writer never waits for the main thread, so this cannot deadlock; it
+// only delays the command being audited.
+static int waitForBufferSpace(size_t len) {
+    long long t0 = ustime_monotonic();
+    long long deadline = t0 + (long long)config.buffer_full_timeout_ms * 1000;
+    int ok = 0;
+
+    pthread_mutex_lock(&config.buffer_mutex);
+    __atomic_store_n(&config.producer_waiting, 1, __ATOMIC_SEQ_CST);
+    while (1) {
+        uint64_t r = __atomic_load_n(&config.buffer_read, __ATOMIC_SEQ_CST);
+        uint64_t w = __atomic_load_n(&config.buffer_written, __ATOMIC_RELAXED);
+        if (config.buffer_size - (size_t)(w - r) >= len) {
+            ok = 1;
+            break;
+        }
+        /* Make sure the writer is draining: wake it if it is asleep or
+         * napping. In backoff it is waiting for the destination; waking it
+         * would not help. We hold buffer_mutex, so it wakes once we wait. */
+        int state = __atomic_load_n(&config.writer_sleeping, __ATOMIC_SEQ_CST);
+        if ((state == AUDIT_WRITER_ASLEEP || state == AUDIT_WRITER_NAPPING) &&
+            __atomic_compare_exchange_n(&config.writer_sleeping, &state, AUDIT_WRITER_AWAKE,
+                                        0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+            pthread_cond_signal(&config.buffer_cond);
+            audit_metrics_inc_writer_wakeup();
+        }
+        long long now = ustime_monotonic();
+        if (now >= deadline) {
+            break;
+        }
+        /* Wait in slices of at most 10 ms, so a missed wake-up costs little. */
+        long long slice = deadline - now < 10000 ? deadline - now : 10000;
+        auditCondWaitUs(&config.space_cond, &config.buffer_mutex, (long)slice);
+    }
+    __atomic_store_n(&config.producer_waiting, 0, __ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(&config.buffer_mutex);
+
+    audit_metrics_buffer_full_wait((uint64_t)(ustime_monotonic() - t0));
+    return ok;
+}
+
+// Count an entry dropped because the ring was full, and warn in the server
+// log: on the first drop, then at most once per AUDIT_DROP_WARN_INTERVAL
+// seconds with the drops since the last warning. Main thread only.
+static void noteBufferDrop(size_t len) {
+    static mstime_t last_warning = 0;
+    static uint64_t events_since = 0, bytes_since = 0;
+
+    audit_metrics_buffer_drop(len);
+    audit_metrics_inc_error();          /* drops have always counted as errors */
+    events_since++;
+    bytes_since += len;
+
+    int first = last_warning == 0;
+    if (auditWarningDue(&last_warning, AUDIT_DROP_WARN_INTERVAL)) {
+        ValkeyModule_Log(NULL, "warning",
+            "Audit buffer full: dropped %llu audit entries (%llu bytes) %s. "
+            "The audit destination is not keeping up; consider a larger audit.buffer_size. "
+            "INFO audit shows buffer_dropped_events.",
+            (unsigned long long)events_since, (unsigned long long)bytes_since,
+            first ? "so far" : "since the last warning");
+        events_since = 0;
+        bytes_since = 0;
+    }
+}
+
+// Queue one formatted entry of `len` bytes. `message` must have room for two
+// more bytes (newline + NUL) at message[len].
+static void writeAuditEntry(char *message, size_t len) {
+    if (!config.enabled || !config.protocol_ready || len == 0) {
         return;
     }
-    
-    audit_metrics_inc_event(); 
-    
-    /* Format message */
-    va_list args;
-    char message[4096];
-    
-    /* Format message */
-    va_start(args, format);
-    vsnprintf(message, sizeof(message) - 2, format, args);
-    va_end(args);
-    
+
+    audit_metrics_inc_event();
+
     /* Add newline if needed */
-    size_t len = strlen(message);
     if (message[len-1] != '\n') {
         message[len] = '\n';
         message[len+1] = '\0';
         len++;
     }
     
-    /* Handle immediate output for unbuffered protocols */
-    pthread_mutex_lock(&config.log_mutex);
-    
-    if (config.buffer_size == 0) {
-        /* Unbuffered output */
-        switch (config.protocol) {
-            case AUDIT_PROTOCOL_FILE:
-                if (config.file_fd != -1) {
-                    ssize_t bytes_written = write(config.file_fd, message, len);
-                    if (bytes_written == -1) {
-                        // Only handle complete error - partial writes should result in complete error
-                        ValkeyModule_Log(NULL, "warning", "Audit: Error writing to audit log");
-                        audit_metrics_inc_error();  
-                    }
-                }
-                break;
-                
-            case AUDIT_PROTOCOL_SYSLOG:
-                /* Remove newline for syslog */
-                if (message[len-1] == '\n') {
-                    message[len-1] = '\0';
-                }
-                syslog(config.syslog_priority | config.syslog_facility, "%s", message);
-                break;
-                
-            case AUDIT_PROTOCOL_TCP:
-                if (config.tcp_connected) {
-                    int tcp_result = writeToTcp(message, len);
-                    if (tcp_result < 0) {
-                        audit_metrics_inc_error();
-                    }
-                }
-                break;
-        }
-    } else {
-        // Buffered output
-        pthread_mutex_lock(&config.buffer_mutex);
-        size_t written = circularBufferWrite(message, len);
-        
-        /* Signal worker thread that new data is available */
-        if (written > 0) {
-            pthread_cond_signal(&config.buffer_cond);
-        }
-        
-        pthread_mutex_unlock(&config.buffer_mutex);
-        
-        /* If we couldn't write all data, log an error */
-        if (written < len) {
-            fprintf(stderr, "Audit log buffer full, discarded %zu bytes\n", len - written);
-            audit_metrics_inc_error();
+    /* Only the main thread queues entries (all callers are server event and
+     * auth callbacks), so the ring needs no lock here: see
+     * circularBufferWrite. All output goes through the ring buffer: the main
+     * thread never writes to the destination itself. */
+    if (circularBufferWrite(message, len) == 0) {
+        /* Buffer full. With the block policy, wait (bounded) for the writer
+         * to make room; otherwise, or if that times out, drop the entry. */
+        if (config.buffer_full_policy != AUDIT_BUFFER_FULL_BLOCK || !config.buffer ||
+            !waitForBufferSpace(len) || circularBufferWrite(message, len) == 0) {
+            noteBufferDrop(len);
+            return;
         }
     }
+    wakeWriterIfSleeping();
     
-    pthread_mutex_unlock(&config.log_mutex);
 }
 
-static void formatEventText(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
-    time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
-    char timestamp[26];
-    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", tm_info);
+void writeAuditLog(const char *format, ...) {
+    if (!config.enabled || !config.protocol_ready || !format) {
+        return;
+    }
 
-    snprintf(buffer, size, "[%s] [%s] %s result=%s duration_us=%lld keys_modified=%lld client_id=%llu username=%s client_ip=%s:%d server_hostname=%s%s%s%s%s",
+    va_list args;
+    char message[AUDIT_ENTRY_MAX];
+
+    va_start(args, format);
+    vsnprintf(message, sizeof(message) - 2, format, args);
+    va_end(args);
+
+    writeAuditEntry(message, strlen(message));
+}
+
+/* Formatted "YYYY-MM-DD HH:MM:SS" for the current second. localtime() takes
+ * glibc's global lock and, with TZ unset, stats /etc/localtime on every
+ * call, so it is only called when the second changes. Main thread only:
+ * every caller runs in a command or event callback. localtime() (not
+ * localtime_r) is kept so a change to /etc/localtime is still noticed. */
+static const char *auditTimestamp(void) {
+    static time_t cached_sec = (time_t)-1;
+    static char cached[26];
+    time_t now = time(NULL);
+    if (now != cached_sec) {
+        struct tm *tm_info = localtime(&now);
+        if (!tm_info || strftime(cached, sizeof(cached), "%Y-%m-%d %H:%M:%S", tm_info) == 0)
+            cached[0] = '\0';
+        cached_sec = now;
+    }
+    return cached;
+}
+
+static int formatEventText(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
+    const char *timestamp = auditTimestamp();
+
+    return snprintf(buffer, size, "[%s] [%s] %s result=%s duration_us=%lld keys_modified=%lld client_id=%llu username=%s client_ip=%s:%d server_hostname=%s%s%s%s%s",
              timestamp, category, command, flag, duration_us, dirty, client_id, username, client_ip, client_port, server_hostname,
              (command_args && *command_args) ? " " : "",
              (command_args && *command_args) ? command_args : "",
@@ -1004,22 +1410,16 @@ static void formatEventText(char *buffer, size_t size, const char *category, con
              (error && *error) ? error : "");
 }
 
-static void formatEventJson(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
-    time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
-    char timestamp[26];
-    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", tm_info);
+static int formatEventJson(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
+    const char *timestamp = auditTimestamp();
 
-    snprintf(buffer, size,
+    return snprintf(buffer, size,
         "{\"timestamp\":\"%s\",\"category\":\"%s\",\"command\":\"%s\",\"command_args\":\"%s\",\"result\":\"%s\",\"duration_us\":%lld,\"keys_modified\":%lld,\"client_id\":%llu,\"username\":\"%s\",\"client_ip\":\"%s\",\"client_port\":%d,\"server_hostname\":\"%s\",\"error\":\"%s\"}",
         timestamp, category, command, command_args ? command_args : "", flag, duration_us, dirty, client_id, username, client_ip, client_port, server_hostname, error ? error : "");
 }
 
-static void formatEventCsv(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
-    time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
-    char timestamp[26];
-    strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", tm_info);
+static int formatEventCsv(char *buffer, size_t size, const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, const char *flag, long long duration_us, long long dirty, const char *error) {
+    const char *timestamp = auditTimestamp();
 
     char escaped_args[1024] = "";
     if (command_args) {
@@ -1043,29 +1443,43 @@ static void formatEventCsv(char *buffer, size_t size, const char *category, cons
         *dst = '\0';
     }
 
-    snprintf(buffer, size, "%s,%s,%s,%s,%s,%lld,%lld,%llu,%s,%s,%d,%s,%s",
+    return snprintf(buffer, size, "%s,%s,%s,%s,%s,%lld,%lld,%llu,%s,%s,%d,%s,%s",
              timestamp, category, command, escaped_args, flag, duration_us, dirty, client_id, username, client_ip, client_port, server_hostname, escaped_error);
 }
 
 static void logAuditEventFull(const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, int flag, long long duration_us, long long dirty, const char *error) {
-    char buffer[4096];
+    if (!config.enabled || !config.protocol_ready) {
+        return;
+    }
+
+    char buffer[AUDIT_ENTRY_MAX];
     const char* flag_texts[] = {"FAILURE", "SUCCESS", "ATTEMPT", "EXECUTE", "ERROR", "DEBUG"};
     const char* flag_text = flag_texts[flag];
+    int n;
 
     switch(config.format) {
         case FORMAT_JSON:
-            formatEventJson(buffer, sizeof(buffer), category, command, command_args, client_id, username, client_ip, client_port, flag_text, duration_us, dirty, error);
+            n = formatEventJson(buffer, sizeof(buffer), category, command, command_args, client_id, username, client_ip, client_port, flag_text, duration_us, dirty, error);
             break;
         case FORMAT_CSV:
-            formatEventCsv(buffer, sizeof(buffer), category, command, command_args, client_id, username, client_ip, client_port, flag_text, duration_us, dirty, error);
+            n = formatEventCsv(buffer, sizeof(buffer), category, command, command_args, client_id, username, client_ip, client_port, flag_text, duration_us, dirty, error);
             break;
         case FORMAT_TEXT:
         default:
-            formatEventText(buffer, sizeof(buffer), category, command, command_args, client_id, username, client_ip, client_port, flag_text, duration_us, dirty, error);
+            n = formatEventText(buffer, sizeof(buffer), category, command, command_args, client_id, username, client_ip, client_port, flag_text, duration_us, dirty, error);
             break;
     }
+    if (n <= 0) {
+        return;
+    }
 
-    writeAuditLog("%s", buffer);
+    // Same cap the former writeAuditLog("%s", buffer) pass applied
+    // (vsnprintf into sizeof - 2), so output is unchanged.
+    size_t len = (size_t)n;
+    if (len > sizeof(buffer) - 3) {
+        len = sizeof(buffer) - 3;
+    }
+    writeAuditEntry(buffer, len);
 }
 
 static void logAuditEvent(const char *category, const char *command, const char *command_args, unsigned long long client_id, const char *username, const char *client_ip, int client_port, int flag) {
@@ -1109,6 +1523,18 @@ AuditRuntimeStats getAuditRuntimeStats(void) {
     stats.prefix_filter_matches = audit_filter_stats.prefix_filter_matches;
     stats.custom_category_matches = audit_filter_stats.custom_category_matches;
     stats.user_command_lookups = audit_filter_stats.user_command_lookups;
+    return stats;
+}
+
+// Buffer size and current fill level for INFO audit
+AuditBufferStats getAuditBufferStats(void) {
+    AuditBufferStats stats = {0};
+
+    stats.size = config.buffer_size;
+
+    if (config.buffer != NULL) {
+        stats.used = ringUsed();
+    }
     return stats;
 }
 
@@ -2573,6 +2999,64 @@ int setAuditPayloadDisable(const char *name, int new_val, void *privdata, Valkey
     return VALKEYMODULE_OK;
 }
 
+long long getAuditWriteBatchSize(const char *name, void *privdata) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    return (long long)__atomic_load_n(&config.write_batch_size, __ATOMIC_RELAXED);
+}
+
+int setAuditWriteBatchSize(const char *name, long long new_val, void *privdata, ValkeyModuleString **err) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    VALKEYMODULE_NOT_USED(err);
+    /* Read by the writer thread at the start of every batch */
+    __atomic_store_n(&config.write_batch_size, (size_t)new_val, __ATOMIC_RELAXED);
+    return VALKEYMODULE_OK;
+}
+
+long long getAuditWriterLingerMs(const char *name, void *privdata) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    return __atomic_load_n(&config.writer_linger_ms, __ATOMIC_RELAXED);
+}
+
+int setAuditWriterLingerMs(const char *name, long long new_val, void *privdata, ValkeyModuleString **err) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    VALKEYMODULE_NOT_USED(err);
+    /* Read by the writer thread each time the ring is empty */
+    __atomic_store_n(&config.writer_linger_ms, (int)new_val, __ATOMIC_RELAXED);
+    return VALKEYMODULE_OK;
+}
+
+int getAuditBufferFullPolicy(const char *name, void *privdata) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    return config.buffer_full_policy;
+}
+
+int setAuditBufferFullPolicy(const char *name, int val, void *privdata, ValkeyModuleString **err) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    VALKEYMODULE_NOT_USED(err);
+    config.buffer_full_policy = val;
+    return VALKEYMODULE_OK;
+}
+
+long long getAuditBufferFullTimeoutMs(const char *name, void *privdata) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    return config.buffer_full_timeout_ms;
+}
+
+int setAuditBufferFullTimeoutMs(const char *name, long long new_val, void *privdata, ValkeyModuleString **err) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    VALKEYMODULE_NOT_USED(err);
+    config.buffer_full_timeout_ms = (int)new_val;
+    return VALKEYMODULE_OK;
+}
+
 long long getAuditPayloadMaxSize(const char *name, void *privdata) {
     VALKEYMODULE_NOT_USED(name);
     VALKEYMODULE_NOT_USED(privdata);
@@ -2942,20 +3426,33 @@ int setAuditTcpBufferOnDisconnect(const char *name, int new_val, void *privdata,
     }
 }
 
-ValkeyModuleString *getAuditBufferSize(const char *name, void *privdata) {
+// audit.buffer_size (numeric, immutable, accepts memory units such as 64mb)
+long long getAuditBufferSize(const char *name, void *privdata) {
     VALKEYMODULE_NOT_USED(name);
     VALKEYMODULE_NOT_USED(privdata);
-    
-    char size_str[32];
-    snprintf(size_str, sizeof(size_str), "%zu", config.buffer_size);
-    return ValkeyModule_CreateString(NULL, size_str, strlen(size_str));
+
+    return (long long)config.buffer_size;
 }
 
-int setAuditBufferSize(const char *name, ValkeyModuleString *new_val, void *privdata, ValkeyModuleString **err) {
+int setAuditBufferSize(const char *name, long long new_val, void *privdata, ValkeyModuleString **err) {
     VALKEYMODULE_NOT_USED(name);
-    VALKEYMODULE_NOT_USED(new_val);
     VALKEYMODULE_NOT_USED(privdata);
-    VALKEYMODULE_NOT_USED(err);
+
+    // The config is registered IMMUTABLE, so the server only calls this while
+    // the module loads, before initAuditLog() allocates the buffer. Refuse a
+    // change after that point rather than silently ignoring it.
+    if (config.buffer != NULL) {
+        const char *msg = "ERR audit.buffer_size can only be set at startup";
+        *err = ValkeyModule_CreateString(NULL, msg, strlen(msg));
+        return VALKEYMODULE_ERR;
+    }
+
+    // The server enforces AUDIT_BUFFER_SIZE_MIN..AUDIT_BUFFER_SIZE_MAX.
+    config.buffer_size = (size_t)new_val;
+
+    if (loglevel_debug) {
+        printf("Audit: buffer_size set to %zu\n", config.buffer_size);
+    }
 
     return VALKEYMODULE_OK;
 }
@@ -4181,14 +4678,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (audit_metrics_register_info(ctx) == VALKEYMODULE_ERR)
         return VALKEYMODULE_ERR;  
 
-    // Initialize audit logging system
-    if (initAuditLog(&config) != 0) {
-        ValkeyModule_Log(ctx, "warning", "Failed to initialize audit logging system");
-        // Clean up any resources and potentially return error
-        if (config.file_fd != -1) close(config.file_fd);
-        return VALKEYMODULE_ERR;
-    }
-    ValkeyModule_Log(ctx, "notice", "Audit logging system initialized successfully");
+    // The audit logging system (buffer + writer thread) is initialized after
+    // ValkeyModule_LoadConfigs, so audit.buffer_size from the config file applies.
 
     // Initialize new filter systems
     initPrefixFilters();
@@ -4314,6 +4805,40 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     }
 
+    if (ValkeyModule_RegisterNumericConfig(ctx, "write_batch_size", AUDIT_WRITE_BATCH_DEFAULT,
+           VALKEYMODULE_CONFIG_DEFAULT | VALKEYMODULE_CONFIG_MEMORY,
+           AUDIT_WRITE_BATCH_MIN, AUDIT_WRITE_BATCH_MAX,
+           getAuditWriteBatchSize, setAuditWriteBatchSize,
+           NULL, NULL) == VALKEYMODULE_ERR) {
+        return VALKEYMODULE_ERR;
+    }
+
+    static const char *buffer_full_names[] = {"drop", "block"};
+    static const int buffer_full_values[] = {AUDIT_BUFFER_FULL_DROP, AUDIT_BUFFER_FULL_BLOCK};
+    if (ValkeyModule_RegisterEnumConfig(ctx, "buffer_full_policy", AUDIT_BUFFER_FULL_DROP,
+           VALKEYMODULE_CONFIG_DEFAULT,
+           buffer_full_names, buffer_full_values, 2,
+           getAuditBufferFullPolicy, setAuditBufferFullPolicy,
+           NULL, NULL) == VALKEYMODULE_ERR) {
+        return VALKEYMODULE_ERR;
+    }
+
+    if (ValkeyModule_RegisterNumericConfig(ctx, "buffer_full_timeout_ms", AUDIT_BUFFER_FULL_TIMEOUT_DEFAULT,
+           VALKEYMODULE_CONFIG_DEFAULT,
+           AUDIT_BUFFER_FULL_TIMEOUT_MIN, AUDIT_BUFFER_FULL_TIMEOUT_MAX,
+           getAuditBufferFullTimeoutMs, setAuditBufferFullTimeoutMs,
+           NULL, NULL) == VALKEYMODULE_ERR) {
+        return VALKEYMODULE_ERR;
+    }
+
+    if (ValkeyModule_RegisterNumericConfig(ctx, "writer_linger_ms", AUDIT_WRITER_LINGER_DEFAULT,
+           VALKEYMODULE_CONFIG_DEFAULT,
+           AUDIT_WRITER_LINGER_MIN, AUDIT_WRITER_LINGER_MAX,
+           getAuditWriterLingerMs, setAuditWriterLingerMs,
+           NULL, NULL) == VALKEYMODULE_ERR) {
+        return VALKEYMODULE_ERR;
+    }
+
     if (ValkeyModule_RegisterNumericConfig(ctx, "payload_maxsize", config.max_payload_size,
            VALKEYMODULE_CONFIG_DEFAULT,
            0,            // Minimum value
@@ -4427,15 +4952,16 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
         return VALKEYMODULE_ERR;
     }
 
-    // Register buffer size configuration
-    //if (ValkeyModule_RegisterNumericConfig(ctx, "buffer_size", config.buffer_size,
-    //       VALKEYMODULE_CONFIG_DEFAULT,
-    //       1024,         // Minimum 1KB
-    //       LLONG_MAX,    // Maximum value
-    //       getAuditBufferSize, setAuditBufferSize, 
-    //       NULL, NULL) == VALKEYMODULE_ERR) {
-    //    return VALKEYMODULE_ERR;
-    //}
+    // Register buffer size configuration. Startup-only: the buffer is allocated
+    // once, after ValkeyModule_LoadConfigs below.
+    if (ValkeyModule_RegisterNumericConfig(ctx, "buffer_size", AUDIT_BUFFER_SIZE_DEFAULT,
+           VALKEYMODULE_CONFIG_IMMUTABLE | VALKEYMODULE_CONFIG_MEMORY,
+           AUDIT_BUFFER_SIZE_MIN,
+           AUDIT_BUFFER_SIZE_MAX,
+           getAuditBufferSize, setAuditBufferSize,
+           NULL, NULL) == VALKEYMODULE_ERR) {
+        return VALKEYMODULE_ERR;
+    }
 
     // audit.exclude_commands
     if (ValkeyModule_RegisterStringConfig(ctx, "exclude_commands", "", 
@@ -4465,6 +4991,19 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_LoadConfigs(ctx) == VALKEYMODULE_ERR) {
         return VALKEYMODULE_ERR;
     }
+
+    // Initialize audit logging system now that audit.buffer_size is final.
+    // Nothing writes audit events before this: the event callbacks are
+    // registered below.
+    if (initAuditLog(&config) != 0) {
+        ValkeyModule_Log(ctx, "warning", "Failed to initialize audit logging system");
+        // Clean up any resources and potentially return error
+        if (config.file_fd != -1) close(config.file_fd);
+        return VALKEYMODULE_ERR;
+    }
+    ValkeyModule_Log(ctx, "notice",
+                     "Audit logging system initialized successfully (buffer_size=%zu)",
+                     config.buffer_size);
     
     // Register the AUDITUSERS command separately (keeping it as a top-level command)
     if (ValkeyModule_CreateCommand(ctx, "auditusers", 
