@@ -152,6 +152,15 @@ The writer turns records into text, JSON or CSV.
 Option B gets the main-thread saving of option A without its unbounded
 memory, and without the cross-thread release problem.
 
+Once formatting is off the main thread, smaller per-entry costs there
+matter more. One to revisit then: `circularBufferWrite` turns the
+monotonic `buffer_written` counter into a ring position with
+`% buffer_size`, a 64-bit divide (about 10 ns) on every entry. Requiring
+a power-of-two `audit.buffer_size` would make it a mask, but changes
+which values the config accepts; keeping a separately wrapped head index
+avoids that, at the cost of a second variable the two threads must keep
+consistent.
+
 ## Independent quick win: cache the timestamp
 
 Format the timestamp once per second with `localtime_r` and reuse it for
