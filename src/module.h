@@ -39,7 +39,33 @@
 #define RESULT_MODE_FAILURES 1  // Subscribe to failure events only (zero success overhead)
 
 #define AUDIT_LOG_BUFFER_SIZE (1*1024*1024)   // 1MB buffer
+#define AUDIT_ENTRY_MAX 4096                  // max formatted entry, incl. newline + NUL
+/* audit.writer_linger_ms: when the ring empties, the writer naps
+ * AUDIT_WRITER_NAP_US at a time for up to this long before its long (1 s)
+ * sleep. The main thread does not signal a napping writer unless the ring
+ * reaches 1/AUDIT_WAKE_FILL_DIVISOR full, so a busy server almost never
+ * signals. 0 = sleep as soon as the ring is empty. */
+#define AUDIT_WRITER_NAP_US 1000
+#define AUDIT_WRITER_LINGER_DEFAULT 10
+#define AUDIT_WRITER_LINGER_MIN 0
+#define AUDIT_WRITER_LINGER_MAX 1000
+#define AUDIT_WAKE_FILL_DIVISOR 4
+#define AUDIT_WRITER_AWAKE 0
+#define AUDIT_WRITER_ASLEEP 1
+#define AUDIT_WRITER_NAPPING 2
+#define AUDIT_DROP_WARN_INTERVAL 10           // seconds between "buffer full" warnings
+
+// audit.write_batch_size: most bytes the writer takes from the ring per write
+#define AUDIT_WRITE_BATCH_DEFAULT (256LL * 1024)
+#define AUDIT_WRITE_BATCH_MIN     (8LL * 1024)          // > largest entry
+#define AUDIT_WRITE_BATCH_MAX     (64LL * 1024 * 1024)
 #define AUDIT_LOG_FLUSH_INTERVAL 1000         // Flush every 1000ms
+
+// audit.buffer_size: size of the circular buffer between the main thread and
+// the log writer thread. Startup-only (immutable) config.
+#define AUDIT_BUFFER_SIZE_DEFAULT (16LL * 1024 * 1024)    // 16MB
+#define AUDIT_BUFFER_SIZE_MIN     (64LL * 1024)           // 64KB: well above one 4KB audit line
+#define AUDIT_BUFFER_SIZE_MAX     (1024LL * 1024 * 1024)  // 1GB
 
 // User-defined command storage
 #define MAX_USER_COMMANDS 200
@@ -60,6 +86,8 @@ typedef struct AuditConfig {
     int always_audit_config;
     int ignore_internal_clients; // New flag to ignore internal clients
     int command_result_mode;        // RESULT_MODE_ALL or RESULT_MODE_FAILURES
+    size_t write_batch_size;        // max bytes per writer batch (atomic access)
+    int writer_linger_ms;           // audit.writer_linger_ms (atomic access)
 
     /* TCP-specific settings */
     char *tcp_host;
@@ -71,22 +99,26 @@ typedef struct AuditConfig {
     int tcp_buffer_on_disconnect;
 
      /* Internal fields */
-     pthread_mutex_t log_mutex;     /* Mutex for thread safety */
      int tcp_socket;                /* Current TCP socket, -1 if not connected */
      int tcp_connected;             /* TCP connection state */
      time_t tcp_last_connect;       /* Last connection attempt time */
      int tcp_retry_count;           /* Current retry count */
      
-     /* Circular buffer */
+     /* Circular buffer: set before the writer starts, then read-only */
      char *buffer;                  /* Circular buffer for logs */
      size_t buffer_size;            /* Size of the buffer */
-     size_t buffer_head;            /* Write position */
-     size_t buffer_tail;            /* Read position */
-     size_t buffer_used;            /* Number of bytes in buffer */
-     pthread_t worker_thread;       /* Background worker thread */
+     /* Single producer (main thread), single consumer (writer thread):
+      * monotonic byte counters, position = counter % buffer_size.
+      * What each thread stores sits on a cache line of its own, so a store
+      * by one thread does not evict the fields above, which the main
+      * thread reads for every entry. */
+     _Alignas(64) uint64_t buffer_written; /* Bytes ever queued; main thread stores */
+     _Alignas(64) uint64_t buffer_read;    /* Bytes ever consumed; writer stores */
+     int writer_sleeping;           /* AUDIT_WRITER_AWAKE/ASLEEP/NAPPING; writer stores */
+     _Alignas(64) pthread_t worker_thread; /* Background worker thread */
      pthread_mutex_t buffer_mutex;  /* Buffer mutex */
      pthread_cond_t buffer_cond;    /* Buffer condition variable */
-     int worker_running;            /* Worker thread state */
+     int worker_started;            /* Worker thread created by initAuditLog */
      int shutdown_flag;             /* Signal to shutdown */
 } AuditConfig;
 
