@@ -66,6 +66,9 @@ Available parameters:
 | `audit.tcp_reconnect_on_failure` | boolean | yes \| no | yes | Automatic reconnect to TCP destination on failure. |
 | `audit.ignore_internal_clients` | boolean | yes \| no | yes | Do not audit internal clients like replication clients. |
 | `audit.custom_category` | string | | | Define custom event category for auditing, see [Excluding commands through a custom category](#excluding-commands-through-a-custom-category). |
+| `audit.buffer_size` | memory | 64kb - 1gb | 16mb | Size of the buffer between the main thread and the audit log writer thread. Startup only: set it in the config file or with `MODULE LOADEX`; `CONFIG SET` is rejected. |
+| `audit.write_batch_size` | memory | 8kb - 64mb | 256kb | Most bytes the writer thread takes from the audit buffer per write. The writer drains the whole backlog up to this size in one `writev` (file, TCP) or one pass of syslog calls. |
+| `audit.writer_linger_ms` | integer | 0 - 1000 | 10 | How long the writer thread keeps checking for new entries (in 1 ms naps) after the audit buffer empties, before it goes to sleep. While it lingers, the main thread does not have to wake it, which keeps the cost of auditing low on a busy server. An entry may wait up to 1 ms longer to be written. 0 = sleep as soon as the buffer is empty: lowest latency, highest main-thread cost. On a server with a steady low rate of audited commands (say one every few ms), the writer keeps lingering and wakes about 1,000 times a second on its timer; set 0 if that idle CPU use matters more than the main-thread cost. |
 | `audit.exclude_commands` | string | | | [Exclude specific commands from audit log](#exclude-specific-commands-from-audit-log) |
 | `audit.prefix_filter` | string | | | [Exclude commands by prefix](#exclude-commands-by-prefix) |
 
@@ -251,6 +254,25 @@ CONFIG SET audit.custom_category "admin:CONFIG,ACL,SAVE,BGSAVE"
 ```
 CONFIG SET audit.events "connections,auth,flushes,admin"
 ```
+
+### Monitoring the audit buffer
+
+Audit entries are queued in a buffer of `audit.buffer_size` bytes and written by a background thread. `INFO audit` reports:
+
+| Field | Meaning |
+|-------|---------|
+| `audit_buffer_size` | Configured buffer size in bytes |
+| `audit_buffer_used_bytes` | Bytes currently waiting to be written |
+| `audit_buffer_peak_used_bytes` | Highest fill level since startup |
+| `audit_buffer_dropped_events` | Audit entries dropped because the buffer was full |
+| `audit_buffer_dropped_bytes` | Bytes of those entries |
+| `audit_buffer_writer_wakeups` | Times the writer thread was woken |
+| `audit_buffer_writer_batches` | Batches the writer thread wrote |
+| `audit_file_write_errors` | Batches that could not be written to the audit file (for example, disk full); their entries are lost |
+
+An entry that does not fit is dropped whole, never written in part. Drops also count in `audit_total_errors`, and the server log gets a warning on the first drop and then at most every 10 seconds. If `audit_buffer_peak_used_bytes` approaches `audit_buffer_size`, or entries are dropped, the destination is not keeping up: raise `audit.buffer_size` or check the destination.
+
+A failed write to the audit file also counts in `audit_total_errors`, sets `audit_file_status` to `error` until a write succeeds again, and logs a warning in the server log on the first failure and then at most every 10 seconds.
 
 ## Manual Module Testing
 
