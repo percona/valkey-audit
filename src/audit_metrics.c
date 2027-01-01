@@ -66,7 +66,19 @@ void audit_metrics_reset(void) {
     g_metrics.total_events = 0;
     g_metrics.total_errors = 0;
     g_metrics.exclusion_hits = 0;
-    
+    g_metrics.writer_wakeups = 0;
+    g_metrics.writer_batches = 0;
+    g_metrics.file_write_errors = 0;
+
+    // Buffer counters; the peak restarts from zero and rises with the next write
+    __atomic_store_n(&g_metrics.buffer_peak_used, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_metrics.buffer_dropped_events, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_metrics.buffer_dropped_bytes, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_metrics.tcp_discarded_events, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_metrics.tcp_discarded_bytes, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_metrics.buffer_full_waits, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_metrics.buffer_full_wait_us, 0, __ATOMIC_RELAXED);
+
     // Reset start time for uptime calculation
     g_metrics.start_time = time(NULL);
     
@@ -125,6 +137,31 @@ void AuditInfoFunc(ValkeyModuleInfoCtx *ctx, int for_crash_report) {
         ValkeyModule_InfoAddFieldDouble(ctx, "error_rate_percent", 0.0);
     }
     
+    // === Audit Buffer (audit.buffer_size) ===
+    AuditBufferStats buffer_stats = getAuditBufferStats();
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_size", buffer_stats.size);
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_used_bytes", buffer_stats.used);
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_peak_used_bytes",
+                                       __atomic_load_n(&g_metrics.buffer_peak_used, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_dropped_events",
+                                       __atomic_load_n(&g_metrics.buffer_dropped_events, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_dropped_bytes",
+                                       __atomic_load_n(&g_metrics.buffer_dropped_bytes, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_full_waits",
+                                       __atomic_load_n(&g_metrics.buffer_full_waits, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_full_wait_us",
+                                       __atomic_load_n(&g_metrics.buffer_full_wait_us, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "tcp_discarded_events",
+                                       __atomic_load_n(&g_metrics.tcp_discarded_events, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "tcp_discarded_bytes",
+                                       __atomic_load_n(&g_metrics.tcp_discarded_bytes, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_writer_wakeups",
+                                       __atomic_load_n(&g_metrics.writer_wakeups, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "buffer_writer_batches",
+                                       __atomic_load_n(&g_metrics.writer_batches, __ATOMIC_RELAXED));
+    ValkeyModule_InfoAddFieldULongLong(ctx, "file_write_errors",
+                                       __atomic_load_n(&g_metrics.file_write_errors, __ATOMIC_RELAXED));
+
     // === Hash Table Statistics (from snapshot) ===
     ValkeyModule_InfoAddFieldLongLong(ctx, "hash_table_size", filter_stats.hash_table_size);
     ValkeyModule_InfoAddFieldLongLong(ctx, "hash_table_used", filter_stats.hash_table_used);
